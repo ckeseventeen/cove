@@ -69,9 +69,19 @@ mod system {
     }
 }
 
-/// Open a web address in the default browser.
+/// Open a web address in the default browser (http/https only).
 pub fn open_url(url: &str) -> Result<()> {
-    system::open_url(url)
+    let parsed = url::Url::parse(url)
+        .map_err(|_| NimbusError::Validation("无效的网页链接".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(NimbusError::Validation("只允许打开 http 或 https 链接".into()));
+    }
+    system::open_url(parsed.as_str())
+}
+
+#[tauri::command]
+pub(crate) fn open_external_url(url: String) -> Result<()> {
+    open_url(&url)
 }
 
 /// Open a file with its default app.

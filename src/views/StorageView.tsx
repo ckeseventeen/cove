@@ -5,10 +5,7 @@ import {
   ChevronUp,
   CircleAlert,
   Ellipsis,
-  FileText,
-  Film,
   LoaderCircle,
-  Music2,
   Plus,
 } from "lucide-react";
 import { parentPath, type Route } from "../app/navigation";
@@ -128,6 +125,8 @@ export function StorageView({ library, account, path, clipboard, onClipboard, on
   const request = useRef(0);
   const container = useRef<HTMLDivElement>(null);
   const lastCopy = useRef(0);
+  const location = useRef({ accountId: account.id, path });
+  location.current = { accountId: account.id, path };
 
   useEffect(() => {
     const generation = ++request.current;
@@ -144,6 +143,9 @@ export function StorageView({ library, account, path, clipboard, onClipboard, on
       .finally(() => {
         if (generation === request.current) setFetching(false);
       });
+    return () => {
+      if (request.current === generation) request.current += 1;
+    };
   }, [account.id, path, reload]);
 
   useEffect(() => {
@@ -221,13 +223,16 @@ export function StorageView({ library, account, path, clipboard, onClipboard, on
   /** PDFs open in the native reader; cloud copies are downloaded first. */
   const read = async (entry: CloudEntry) => {
     if (busyId) return;
+    const targetAccountId = account.id;
     setBusyId(entry.id);
     try {
-      await openDocument(account.id, entry.path, entry.name, entry.id, entry.size);
+      await openDocument(targetAccountId, entry.path, entry.name, entry.id, entry.size);
     } catch (cause) {
-      notify(`无法打开“${entry.name}”：${errorText(cause)}`, "error");
+      if (location.current.accountId === targetAccountId) {
+        notify(`无法打开“${entry.name}”：${errorText(cause)}`, "error");
+      }
     } finally {
-      setBusyId(null);
+      setBusyId((current) => (current === entry.id ? null : current));
     }
   };
 
@@ -250,16 +255,19 @@ export function StorageView({ library, account, path, clipboard, onClipboard, on
 
   const paste = async (destination = path, source = clipboard) => {
     if (!source) return;
+    const targetAccount = account;
     const sourceAccount = library.accounts.find((item) => item.id === source.accountId);
-    if (!sourceAccount || !canCopyBetween(sourceAccount, account) || (account.provider === "local" && destination === "/")) {
+    if (!sourceAccount || !canCopyBetween(sourceAccount, targetAccount) || (targetAccount.provider === "local" && destination === "/")) {
       notify("无法粘贴到这个位置", "error");
       return;
     }
     setBusy(true);
     try {
-      await copyEntry(source.accountId, source.path, source.id, source.isDir, account.id, destination);
-      notify(`已将“${source.name}”拷贝到“${destination.split("/").filter(Boolean).at(-1) ?? account.label}”`, "success");
-      if (destination === path) setReload((value) => value + 1);
+      await copyEntry(source.accountId, source.path, source.id, source.isDir, targetAccount.id, destination);
+      notify(`已将“${source.name}”拷贝到“${destination.split("/").filter(Boolean).at(-1) ?? targetAccount.label}”`, "success");
+      if (location.current.accountId === targetAccount.id && location.current.path === destination) {
+        setReload((value) => value + 1);
+      }
     } catch (cause) {
       notify(`拷贝失败：${errorText(cause)}`, "error");
     } finally {

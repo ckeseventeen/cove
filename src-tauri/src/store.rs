@@ -233,6 +233,16 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 11 {
+            connection.execute_batch(
+                "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS watch_progress;
+                 DROP TABLE IF EXISTS media_editions;
+                 DROP TABLE IF EXISTS media_items;
+                 PRAGMA user_version = 11;
+                 COMMIT;",
+            )?;
+        }
         // Film details from an earlier lookup scheme are never read again.
         connection.execute(
             "DELETE FROM metadata_cache WHERE kind LIKE 'movie-v%' AND kind <> ?1",
@@ -257,8 +267,8 @@ impl Store {
         let connection = self.connection.lock();
         let mut statement = connection.prepare(
             "SELECT id, name, updated_at,
-               COALESCE((SELECT group_concat(file_id, '|') FROM
-                 (SELECT file_id FROM playlist_items WHERE playlist_id = playlists.id ORDER BY position)), '')
+               COALESCE((SELECT group_concat(file_id, '|' ORDER BY position)
+                 FROM playlist_items WHERE playlist_id = playlists.id), '')
              FROM playlists ORDER BY created_at",
         )?;
         let rows = statement.query_map([], |row| {
@@ -388,6 +398,12 @@ impl Store {
         self.connection.lock().execute("INSERT INTO metadata_overrides(file_id,query) VALUES (?1,?2) ON CONFLICT(file_id) DO UPDATE SET query=excluded.query",params![file_id,query])?;
         Ok(())
     }
+    pub fn list_metadata_overrides(&self) -> Result<std::collections::HashMap<String, String>> {
+        let connection = self.connection.lock();
+        let mut statement = connection.prepare("SELECT file_id, query FROM metadata_overrides")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
     /// Saved positions, newest first: enough videos for Home to pick one per film or series
     /// (finished episodes included, so it can offer the next one), and only the last few songs,
     /// so a long album cannot push the videos out.
@@ -473,12 +489,25 @@ impl Store {
             return Ok(None);
         }
         let connection = self.connection.lock();
-        let placeholders = vec!["?"; file_ids.len()].join(",");
-        let mut statement = connection.prepare(&format!(
-            "SELECT speed FROM playback_progress WHERE file_id IN ({placeholders}) ORDER BY updated_at DESC LIMIT 1"
-        ))?;
-        let mut rows = statement.query(rusqlite::params_from_iter(file_ids))?;
-        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+        let mut best: Option<(i64, f64)> = None;
+        for chunk in file_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = connection.prepare(&format!(
+                "SELECT updated_at, speed FROM playback_progress WHERE file_id IN ({placeholders}) ORDER BY updated_at DESC LIMIT 1"
+            ))?;
+            let mut rows = statement.query(rusqlite::params_from_iter(chunk))?;
+            if let Some(row) = rows.next()? {
+                let updated_at: i64 = row.get(0)?;
+                let speed: f64 = row.get(1)?;
+                if match best {
+                    None => true,
+                    Some((prev_at, _)) => updated_at > prev_at,
+                } {
+                    best = Some((updated_at, speed));
+                }
+            }
+        }
+        Ok(best.map(|(_, speed)| speed))
     }
 
     pub fn playback_progress(&self, file_id: &str) -> Result<Option<(f64, f64)>> {
@@ -647,6 +676,15 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    pub fn has_source_file(&self, file_id: &str) -> Result<bool> {
+        let connection = self.connection.lock();
+        Ok(connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM source_files WHERE file_id = ?1 AND present = 1)",
+            [file_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn replace_source_files(
         &self,
         source: &MediaSource,
@@ -769,11 +807,33 @@ impl Store {
         Ok(stored)
     }
 
+    pub fn list_account_file_ids(&self, account_id: &str) -> Result<Vec<String>> {
+        let connection = self.connection.lock();
+        let mut statement = connection.prepare("SELECT id FROM media_files WHERE account_id = ?1")?;
+        let rows = statement.query_map([account_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn list_media_files(&self) -> Result<Vec<MediaFile>> {
         let connection = self.connection.lock();
         let mut statement = connection.prepare(
-            "SELECT id, account_id, remote_path, cloud_path, display_name, size, etag, mime_type, (SELECT sf.source_id FROM source_files sf WHERE sf.file_id=media_files.id AND sf.present=1 ORDER BY sf.source_id LIMIT 1), COALESCE((SELECT ms.kind FROM media_sources ms JOIN source_files sf ON sf.source_id=ms.id WHERE sf.file_id=media_files.id AND sf.present=1 ORDER BY sf.source_id LIMIT 1), media_files.media_kind), COALESCE((SELECT group_concat(source_id,'|') FROM source_files WHERE file_id=media_files.id AND present=1),'')
-             FROM media_files WHERE scan_state = 'ready' AND EXISTS (SELECT 1 FROM source_files WHERE file_id=media_files.id AND present=1) ORDER BY display_name COLLATE NOCASE",
+            "WITH active AS (
+               SELECT sf.file_id,
+                 MIN(sf.source_id) AS first_source_id,
+                 group_concat(sf.source_id, '|') AS all_source_ids
+               FROM source_files sf
+               WHERE sf.present = 1
+               GROUP BY sf.file_id
+             )
+             SELECT mf.id, mf.account_id, mf.remote_path, mf.cloud_path, mf.display_name, mf.size, mf.etag, mf.mime_type,
+               active.first_source_id,
+               COALESCE(ms.kind, mf.media_kind),
+               COALESCE(active.all_source_ids, '')
+             FROM media_files mf
+             JOIN active ON active.file_id = mf.id
+             LEFT JOIN media_sources ms ON ms.id = active.first_source_id
+             WHERE mf.scan_state = 'ready'
+             ORDER BY mf.display_name COLLATE NOCASE",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(MediaFile {

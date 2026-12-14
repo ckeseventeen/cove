@@ -14,6 +14,8 @@ export const EMPTY_STATUS: PlayerStatus = {
   duration: 0,
   speed: 1,
   volume: 100,
+  subDelay: 0,
+  subScale: 1,
   tracks: [],
 };
 

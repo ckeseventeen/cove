@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
 
 use crate::{
     config::TmdbConfig,
@@ -402,108 +401,6 @@ pub fn query_variants(name: &str) -> Vec<String> {
     variants
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{best_result, movie_query, query_variants, MovieMetadata, TmdbSearchResult};
-
-    #[test]
-    fn a_title_that_finds_nothing_tries_its_parts() {
-        assert_eq!(
-            query_variants("教父1 The Godfather 1972"),
-            ["教父1 The Godfather 1972", "The Godfather 1972", "教父1 1972", "教父 1972"]
-        );
-        assert_eq!(query_variants("豺狼的日子"), ["豺狼的日子"]);
-        assert_eq!(query_variants("Iron Man 2010"), ["Iron Man 2010"]);
-        assert_eq!(query_variants("爱德华大夫 Spellbound 1945")[1], "Spellbound 1945");
-        assert_eq!(query_variants("头脑特工队 国粤台英四语"), ["头脑特工队 国粤台英四语", "头脑特工队"]);
-        assert_eq!(query_variants("官方中英双字 The Batman 2022")[1], "The Batman 2022");
-    }
-
-    fn result(media_type: &str, title: &str, date: &str) -> TmdbSearchResult {
-        serde_json::from_value(serde_json::json!({
-            "id": 1, "media_type": media_type,
-            "title": if media_type == "movie" { Some(title) } else { None },
-            "name": if media_type == "tv" { Some(title) } else { None },
-            "release_date": if media_type == "movie" { Some(date) } else { None },
-            "first_air_date": if media_type == "tv" { Some(date) } else { None },
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn search_prefers_the_year_then_the_kind_the_library_found() {
-        let pocahontas = [result("movie", "风中奇缘", "1995-06-10"), result("tv", "风中奇缘", "2014-10-22")];
-        assert_eq!(best_result(&pocahontas, "风中奇缘", None, Some("tv")), 1);
-        assert_eq!(best_result(&pocahontas, "风中奇缘", None, Some("movie")), 0);
-        let monte_cristo = [result("movie", "基督山伯爵", "2024-06-28"), result("tv", "基督山伯爵", "2025-01-13")];
-        assert_eq!(best_result(&monte_cristo, "基督山伯爵", Some("2024"), Some("tv")), 1);
-        let iron_man = [result("movie", "钢铁侠", "2008-04-30"), result("movie", "钢铁侠2", "2010-04-28")];
-        assert_eq!(best_result(&iron_man, "Iron Man", Some("2010"), Some("movie")), 1);
-        assert_eq!(best_result(&iron_man, "钢铁侠", None, None), 0);
-    }
-
-    #[test]
-    fn cached_details_remember_their_lookup_name() {
-        let old: MovieMetadata = serde_json::from_str(
-            r#"{"tmdbId":1,"mediaType":"tv","title":"大明王朝1566","originalTitle":"","year":2007,"overview":"","rating":9.7,"posterUrl":null}"#,
-        )
-        .unwrap();
-        assert_eq!(old.query, None);
-        let mut current = old.clone();
-        current.query = Some("大明王朝1566".into());
-        let json = serde_json::to_string(&current).unwrap();
-        assert!(json.contains(r#""query":"大明王朝1566""#));
-        assert!(!serde_json::to_string(&old).unwrap().contains("query"));
-    }
-
-    #[test]
-    fn extracts_clean_movie_queries() {
-        assert_eq!(
-            movie_query("飞驰人生.Pegasus.2019.CHINESE.1080p.BluRay.mkv"),
-            ("飞驰人生 Pegasus".into(), Some("2019".into()))
-        );
-        assert_eq!(movie_query("年会不能停.国语中字.1080P.mp4").0, "年会不能停");
-        assert_eq!(
-            movie_query("【国语】疯K动物城.Zootopia.2016.BD2160P.mp4").0,
-            "疯K动物城 Zootopia"
-        );
-        assert_eq!(movie_query("《驯鹿宝贝》(1).2024").0, "驯鹿宝贝");
-        assert_eq!(movie_query("Z-装腔启示录").0, "装腔启示录");
-        assert_eq!(movie_query("人生复本S1.2024").0, "人生复本");
-        assert_eq!(movie_query("老练律师[S01][2024]").0, "老练律师");
-        assert_eq!(movie_query("基督山伯爵2024").0, "基督山伯爵");
-        assert_eq!(movie_query("谜探路德维希 第一季 [2024]").0, "谜探路德维希");
-        assert_eq!(movie_query("庆余年第二季.2024").0, "庆余年");
-        assert_eq!(movie_query("Arcane Season1").0, "Arcane");
-        assert_eq!(movie_query("Game.of.Thrones").0, "Game of Thrones");
-        assert_eq!(movie_query("聊｜斋Z异").0, "聊斋志异");
-        assert_eq!(movie_query("轩丨辕J之天之痕").0, "轩辕剑之天之痕");
-        assert_eq!(movie_query("豺狼de日子.2024").0, "豺狼的日子");
-    }
-
-    #[test]
-    fn sequel_numbers_and_years_in_titles_stay_in_the_query() {
-        let query = |name: &str, title: &str, year: Option<&str>| {
-            assert_eq!(
-                movie_query(name),
-                (title.to_owned(), year.map(str::to_owned)),
-                "{name}"
-            );
-        };
-        query("Blade Runner 2049 2017", "Blade Runner 2049", Some("2017"));
-        query("Wonder Woman 1984 2020", "Wonder Woman 1984", Some("2020"));
-        query("1917 2019", "1917", Some("2019"));
-        query("2046", "2046", None);
-        query("银翼杀手2049 2017", "银翼杀手2049", Some("2017"));
-        query("Toy Story 3", "Toy Story 3", None);
-        query("Iron Man 2", "Iron Man 2", None);
-        query("12 Monkeys 1995", "12 Monkeys", Some("1995"));
-        query("2 Fast 2 Furious 2003", "2 Fast 2 Furious", Some("2003"));
-        query("基督山伯爵2024", "基督山伯爵", Some("2024"));
-        query("示例剧 01", "示例剧", None);
-    }
-}
-
 /// Cached film and series details. Bump when lookups change so earlier results are fetched again.
 pub const MOVIE_CACHE: &str = "movie-v7";
 
@@ -531,24 +428,28 @@ fn best_result(results: &[TmdbSearchResult], query: &str, year: Option<&str>, ki
     best
 }
 
-/// Look up a film or series. `kind` is "movie" or "tv" when the library already knows which it is.
-pub async fn movie(name: &str, kind: Option<&str>) -> Result<MovieMetadata> {
-    let config = TmdbConfig::load()?;
-    let (query, year) = movie_query(name);
-    if query.is_empty() {
-        return Err(NimbusError::Validation("无法从文件名识别影视标题".into()));
-    }
-    let http = http()?;
+async fn search_tmdb(
+    http: &reqwest::Client,
+    token: &str,
+    query: &str,
+    year: Option<&str>,
+    target: &str,
+) -> Result<Vec<TmdbSearchResult>> {
+    let (url, year_param, forced_kind) = match target {
+        "movie" => ("https://api.themoviedb.org/3/search/movie", "year", Some("movie")),
+        "tv" => ("https://api.themoviedb.org/3/search/tv", "first_air_date_year", Some("tv")),
+        _ => ("https://api.themoviedb.org/3/search/multi", "year", None),
+    };
     let mut request = http
-        .get("https://api.themoviedb.org/3/search/multi")
-        .bearer_auth(&config.read_access_token)
+        .get(url)
+        .bearer_auth(token)
         .query(&[
-            ("query", query.as_str()),
+            ("query", query),
             ("language", "zh-CN"),
             ("include_adult", "false"),
         ]);
-    if let Some(year) = year.as_deref() {
-        request = request.query(&[("year", year)]);
+    if let Some(year) = year {
+        request = request.query(&[(year_param, year)]);
     }
     let response = request.send().await?;
     if !response.status().is_success() {
@@ -557,13 +458,69 @@ pub async fn movie(name: &str, kind: Option<&str>) -> Result<MovieMetadata> {
             response.status()
         )));
     }
-    let mut results = response
-        .json::<TmdbSearchResponse>()
-        .await?
-        .results
-        .into_iter()
-        .filter(|item| matches!(item.media_type.as_str(), "movie" | "tv"))
-        .collect::<Vec<_>>();
+    let mut results = response.json::<TmdbSearchResponse>().await?.results;
+    if let Some(kind) = forced_kind {
+        for item in &mut results {
+            item.media_type = kind.to_owned();
+        }
+    } else {
+        results.retain(|item| matches!(item.media_type.as_str(), "movie" | "tv"));
+    }
+    Ok(results)
+}
+
+fn tmdb_genre_name(id: i64) -> Option<&'static str> {
+    match id {
+        28 => Some("动作"),
+        12 => Some("冒险"),
+        16 => Some("动画"),
+        35 => Some("喜剧"),
+        80 => Some("犯罪"),
+        99 => Some("纪录片"),
+        18 => Some("剧情"),
+        10751 => Some("家庭"),
+        14 => Some("奇幻"),
+        36 => Some("历史"),
+        27 => Some("恐怖"),
+        10402 => Some("音乐"),
+        9648 => Some("悬疑"),
+        10749 => Some("爱情"),
+        878 => Some("科幻"),
+        10770 => Some("电视电影"),
+        53 => Some("惊悚"),
+        10752 => Some("战争"),
+        37 => Some("西部"),
+        10759 => Some("动作冒险"),
+        10762 => Some("儿童"),
+        10763 => Some("新闻"),
+        10764 => Some("真人秀"),
+        10765 => Some("科幻奇幻"),
+        10766 => Some("肥皂剧"),
+        10767 => Some("脱口秀"),
+        10768 => Some("战争政治"),
+        _ => None,
+    }
+}
+
+/// Look up a film or series. `kind` is "movie" or "tv" when the library already knows which it is.
+pub async fn movie(name: &str, kind: Option<&str>) -> Result<MovieMetadata> {
+    let config = TmdbConfig::load()?;
+    let (query, year) = movie_query(name);
+    if query.is_empty() {
+        return Err(NimbusError::Validation("无法从文件名识别影视标题".into()));
+    }
+    let http = crate::http_client::metadata_http();
+    let mut results = match kind {
+        Some(target @ ("movie" | "tv")) => {
+            let targeted = search_tmdb(http, &config.read_access_token, &query, year.as_deref(), target).await?;
+            if !targeted.is_empty() {
+                targeted
+            } else {
+                search_tmdb(http, &config.read_access_token, &query, year.as_deref(), "multi").await?
+            }
+        }
+        _ => search_tmdb(http, &config.read_access_token, &query, year.as_deref(), "multi").await?,
+    };
     let preferred = best_result(&results, &query, year.as_deref(), kind);
     let result = (!results.is_empty())
         .then(|| results.remove(preferred))
@@ -576,19 +533,7 @@ pub async fn movie(name: &str, kind: Option<&str>) -> Result<MovieMetadata> {
     let genres = result
         .genre_ids
         .iter()
-        .filter_map(|id| match id {
-            16 => Some("动画"),
-            99 => Some("纪录片"),
-            10751 => Some("家庭"),
-            10762 => Some("儿童"),
-            10759 => Some("动作冒险"),
-            18 => Some("剧情"),
-            35 => Some("喜剧"),
-            80 => Some("犯罪"),
-            9648 => Some("悬疑"),
-            878 => Some("科幻"),
-            _ => None,
-        })
+        .filter_map(|&id| tmdb_genre_name(id))
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let credits_url = format!(
@@ -641,22 +586,24 @@ pub async fn music(name: &str) -> Result<MusicMetadata> {
     if query.is_empty() {
         return Err(NimbusError::Validation("无法从文件名识别歌曲".into()));
     }
-    let direct = http_direct().unwrap_or_else(|_| http().expect("http client"));
-    let sys_http = http()?;
+    let direct = crate::http_client::metadata_direct_http();
+    let sys_http = crate::http_client::metadata_http();
 
     let lyrics_request = async {
-        // First try lrclib.net direct (has synced lyrics + metadata)
-        if let Ok(response) = direct
-            .get("https://lrclib.net/api/search")
-            .query(&[("q", query.as_str())])
-            .send()
-            .await
-        {
-            if response.status().is_success() {
-                if let Ok(records) = response.json::<Vec<LyricsRecord>>().await {
-                    if let Some(first) = records.into_iter().next() {
-                        if first.synced_lyrics.is_some() || first.plain_lyrics.is_some() {
-                            return Some(first);
+        // First try lrclib.net direct, falling back to system proxy if direct connection fails.
+        for client in [&direct, &sys_http] {
+            if let Ok(response) = client
+                .get("https://lrclib.net/api/search")
+                .query(&[("q", query.as_str())])
+                .send()
+                .await
+            {
+                if response.status().is_success() {
+                    if let Ok(records) = response.json::<Vec<LyricsRecord>>().await {
+                        if let Some(first) = records.into_iter().next() {
+                            if first.synced_lyrics.is_some() || first.plain_lyrics.is_some() {
+                                return Some(first);
+                            }
                         }
                     }
                 }
@@ -759,31 +706,104 @@ pub async fn music(name: &str) -> Result<MusicMetadata> {
     })
 }
 
-fn http_direct() -> Result<reqwest::Client> {
-    static DIRECT_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = DIRECT_HTTP.get() {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .user_agent("Nimbus/0.2")
-        .connect_timeout(std::time::Duration::from_secs(4))
-        .timeout(std::time::Duration::from_secs(8))
-        .build()?;
-    let _ = DIRECT_HTTP.set(client.clone());
-    Ok(client)
-}
+#[cfg(test)]
+mod tests {
+    use super::{best_result, movie_query, query_variants, MovieMetadata, TmdbSearchResult};
 
-fn http() -> Result<reqwest::Client> {
-    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = HTTP.get() {
-        return Ok(client.clone());
+    #[test]
+    fn a_title_that_finds_nothing_tries_its_parts() {
+        assert_eq!(
+            query_variants("教父1 The Godfather 1972"),
+            ["教父1 The Godfather 1972", "The Godfather 1972", "教父1 1972", "教父 1972"]
+        );
+        assert_eq!(query_variants("豺狼的日子"), ["豺狼的日子"]);
+        assert_eq!(query_variants("Iron Man 2010"), ["Iron Man 2010"]);
+        assert_eq!(query_variants("爱德华大夫 Spellbound 1945")[1], "Spellbound 1945");
+        assert_eq!(query_variants("头脑特工队 国粤台英四语"), ["头脑特工队 国粤台英四语", "头脑特工队"]);
+        assert_eq!(query_variants("官方中英双字 The Batman 2022")[1], "The Batman 2022");
     }
-    let client = reqwest::Client::builder()
-        .user_agent("Nimbus/0.2")
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-    let _ = HTTP.set(client.clone());
-    Ok(client)
+
+    fn result(media_type: &str, title: &str, date: &str) -> TmdbSearchResult {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "media_type": media_type,
+            "title": if media_type == "movie" { Some(title) } else { None },
+            "name": if media_type == "tv" { Some(title) } else { None },
+            "release_date": if media_type == "movie" { Some(date) } else { None },
+            "first_air_date": if media_type == "tv" { Some(date) } else { None },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn search_prefers_the_year_then_the_kind_the_library_found() {
+        let pocahontas = [result("movie", "风中奇缘", "1995-06-10"), result("tv", "风中奇缘", "2014-10-22")];
+        assert_eq!(best_result(&pocahontas, "风中奇缘", None, Some("tv")), 1);
+        assert_eq!(best_result(&pocahontas, "风中奇缘", None, Some("movie")), 0);
+        let monte_cristo = [result("movie", "基督山伯爵", "2024-06-28"), result("tv", "基督山伯爵", "2025-01-13")];
+        assert_eq!(best_result(&monte_cristo, "基督山伯爵", Some("2024"), Some("tv")), 1);
+        let iron_man = [result("movie", "钢铁侠", "2008-04-30"), result("movie", "钢铁侠2", "2010-04-28")];
+        assert_eq!(best_result(&iron_man, "Iron Man", Some("2010"), Some("movie")), 1);
+        assert_eq!(best_result(&iron_man, "钢铁侠", None, None), 0);
+    }
+
+    #[test]
+    fn cached_details_remember_their_lookup_name() {
+        let old: MovieMetadata = serde_json::from_str(
+            r#"{"tmdbId":1,"mediaType":"tv","title":"大明王朝1566","originalTitle":"","year":2007,"overview":"","rating":9.7,"posterUrl":null}"#,
+        )
+        .unwrap();
+        assert_eq!(old.query, None);
+        let mut current = old.clone();
+        current.query = Some("大明王朝1566".into());
+        let json = serde_json::to_string(&current).unwrap();
+        assert!(json.contains(r#""query":"大明王朝1566""#));
+        assert!(!serde_json::to_string(&old).unwrap().contains("query"));
+    }
+
+    #[test]
+    fn extracts_clean_movie_queries() {
+        assert_eq!(
+            movie_query("飞驰人生.Pegasus.2019.CHINESE.1080p.BluRay.mkv"),
+            ("飞驰人生 Pegasus".into(), Some("2019".into()))
+        );
+        assert_eq!(movie_query("年会不能停.国语中字.1080P.mp4").0, "年会不能停");
+        assert_eq!(
+            movie_query("【国语】疯K动物城.Zootopia.2016.BD2160P.mp4").0,
+            "疯K动物城 Zootopia"
+        );
+        assert_eq!(movie_query("《驯鹿宝贝》(1).2024").0, "驯鹿宝贝");
+        assert_eq!(movie_query("Z-装腔启示录").0, "装腔启示录");
+        assert_eq!(movie_query("人生复本S1.2024").0, "人生复本");
+        assert_eq!(movie_query("老练律师[S01][2024]").0, "老练律师");
+        assert_eq!(movie_query("基督山伯爵2024").0, "基督山伯爵");
+        assert_eq!(movie_query("谜探路德维希 第一季 [2024]").0, "谜探路德维希");
+        assert_eq!(movie_query("庆余年第二季.2024").0, "庆余年");
+        assert_eq!(movie_query("Arcane Season1").0, "Arcane");
+        assert_eq!(movie_query("Game.of.Thrones").0, "Game of Thrones");
+        assert_eq!(movie_query("聊｜斋Z异").0, "聊斋志异");
+        assert_eq!(movie_query("轩丨辕J之天之痕").0, "轩辕剑之天之痕");
+        assert_eq!(movie_query("豺狼de日子.2024").0, "豺狼的日子");
+    }
+
+    #[test]
+    fn sequel_numbers_and_years_in_titles_stay_in_the_query() {
+        let query = |name: &str, title: &str, year: Option<&str>| {
+            assert_eq!(
+                movie_query(name),
+                (title.to_owned(), year.map(str::to_owned)),
+                "{name}"
+            );
+        };
+        query("Blade Runner 2049 2017", "Blade Runner 2049", Some("2017"));
+        query("Wonder Woman 1984 2020", "Wonder Woman 1984", Some("2020"));
+        query("1917 2019", "1917", Some("2019"));
+        query("2046", "2046", None);
+        query("银翼杀手2049 2017", "银翼杀手2049", Some("2017"));
+        query("Toy Story 3", "Toy Story 3", None);
+        query("Iron Man 2", "Iron Man 2", None);
+        query("12 Monkeys 1995", "12 Monkeys", Some("1995"));
+        query("2 Fast 2 Furious 2003", "2 Fast 2 Furious", Some("2003"));
+        query("基督山伯爵2024", "基督山伯爵", Some("2024"));
+        query("示例剧 01", "示例剧", None);
+    }
 }

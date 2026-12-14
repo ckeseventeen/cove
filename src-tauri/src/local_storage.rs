@@ -11,11 +11,6 @@ use crate::{
     model::{CloudEntry, MediaFile, ScanResult},
 };
 
-const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "flv", "wmv",
-];
-const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape"];
-
 fn normalized(path: &str) -> Result<PathBuf> {
     let path = if path.trim().is_empty() {
         "/"
@@ -30,20 +25,10 @@ fn normalized(path: &str) -> Result<PathBuf> {
 }
 
 fn media_matches(path: &Path, kind: &str) -> bool {
-    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
         return false;
     };
-    let extension = extension.to_ascii_lowercase();
-    if kind == "document" {
-        crate::media_types::DOCUMENT_EXTENSIONS.contains(&extension.as_str())
-    } else if kind == "course" {
-        // Lessons and their handouts.
-        VIDEO_EXTENSIONS.contains(&extension.as_str()) || crate::media_types::DOCUMENT_EXTENSIONS.contains(&extension.as_str())
-    } else if kind == "music" {
-        AUDIO_EXTENSIONS.contains(&extension.as_str())
-    } else {
-        VIDEO_EXTENSIONS.contains(&extension.as_str())
-    }
+    crate::media_types::matches_kind(name, kind)
 }
 
 fn display_name(path: &Path) -> String {

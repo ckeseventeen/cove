@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
-import { Clapperboard, Ellipsis, FileText, HardDriveDownload, LoaderCircle, Music } from "lucide-react";
+import { Ellipsis, HardDriveDownload, LoaderCircle } from "lucide-react";
 import type { Route } from "../app/navigation";
 import { SOURCE_KINDS } from "../app/sourceKinds";
 import type { Library } from "../app/useLibrary";
+import { aiLanguageLabel, providerLabel as aiProviderLabel } from "../lib/aiSubtitles";
 import { formatBytes, formatRelative, plural } from "../lib/format";
 import { providerLabel } from "../lib/media";
 import { showContextMenu } from "../lib/native";
 import {
   clearMetadataCache,
+  getAiSubtitleSettings,
   getSyncStatus,
   getUiZoom,
   onSyncState,
@@ -15,6 +17,7 @@ import {
   setUiZoom,
   syncNow,
   type Account,
+  type AiSubtitleSettings,
   type MediaSource,
   type SyncStatus,
   type UiZoom,
@@ -24,6 +27,7 @@ import { Popup } from "../ui/controls";
 import { ProviderGlyph } from "../ui/glyphs";
 import type { Notify } from "../ui/Toasts";
 import { AddStorageSheet } from "./AddStorageSheet";
+import { AiSubtitleSettingsSheet } from "./AiSubtitleSettingsSheet";
 import { ServiceSettingsSheet } from "./ServiceSettingsSheet";
 import { SyncSettingsSheet } from "./SyncSettingsSheet";
 
@@ -51,6 +55,8 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
   const [pending, setPending] = useState<"clear" | "refresh" | null>(null);
   const [reconnecting, setReconnecting] = useState<Account | null>(null);
   const [configuring, setConfiguring] = useState(false);
+  const [aiConfiguring, setAiConfiguring] = useState(false);
+  const [aiSettings, setAiSettings] = useState<AiSubtitleSettings | null>(null);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [syncSheet, setSyncSheet] = useState(false);
   const [zoom, setZoom] = useState<UiZoom | null>(null);
@@ -65,6 +71,16 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
     return () => {
       live = false;
       off();
+    };
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    void getAiSubtitleSettings()
+      .then((value) => live && setAiSettings(value))
+      .catch(() => undefined);
+    return () => {
+      live = false;
     };
   }, []);
 
@@ -314,7 +330,7 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
           </div>
           {sync?.accountId &&
             sync.devices.map((device) => (
-              <div className="group-row" key={device.name}>
+              <div className="group-row" key={device.id ?? `${device.name}:${device.syncedAt}`}>
                 <span className="row-main">
                   <span className="row-title">{device.name}</span>
                 </span>
@@ -354,6 +370,30 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
       <section className="group">
         <h2 className="group-title">服务</h2>
         <div className="group-box">
+          <div className="group-row">
+            <span className="row-main">
+              <span className="row-title">智能字幕</span>
+              <span className="row-subtitle">
+                {aiSettings
+                  ? `默认：${aiProviderLabel(aiSettings.provider)} · 源语言 ${aiLanguageLabel(aiSettings.language)}`
+                  : "统一管理语音转写服务、API 密钥与默认字幕偏好"}
+              </span>
+            </span>
+            <StatusValue
+              state={
+                aiSettings
+                  ? aiSettings.provider === "custom"
+                    ? !!aiSettings.customBaseUrl.trim()
+                    : !!aiSettings.savedKeys[aiSettings.provider]
+                  : undefined
+              }
+              on="已配置"
+              off="未配置"
+            />
+            <button className="btn" onClick={() => setAiConfiguring(true)}>
+              设置…
+            </button>
+          </div>
           <div className="group-row">
             <span className="row-main">
               <span className="row-title">百度网盘授权</span>
@@ -436,6 +476,16 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
           onSaved={() => {
             notify("服务配置已保存", "success");
             void library.refresh().catch(() => undefined);
+          }}
+        />
+      )}
+
+      {aiConfiguring && (
+        <AiSubtitleSettingsSheet
+          onClose={() => setAiConfiguring(false)}
+          onSaved={(settings) => {
+            setAiSettings(settings);
+            notify("智能字幕设置已保存", "success");
           }}
         />
       )}

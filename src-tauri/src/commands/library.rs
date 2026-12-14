@@ -84,15 +84,23 @@ pub(crate) fn metadata_cache_clear(state: State<'_, AppState>) -> Result<()> {
 }
 
 #[tauri::command]
-pub(crate) fn app_status(state: State<'_, AppState>) -> Result<AppStatus> {
+pub(crate) async fn app_status(state: State<'_, AppState>) -> Result<AppStatus> {
     let account_count = state.store.list_accounts()?.len();
+    let (baidu_configured, tmdb_configured) = tokio::task::spawn_blocking(|| {
+        (
+            config::BaiduConfig::load().is_ok(),
+            config::TmdbConfig::load().is_ok(),
+        )
+    })
+    .await
+    .map_err(|e| NimbusError::Internal(e.to_string()))?;
     Ok(AppStatus {
         platform: if cfg!(windows) { "Windows" } else { "macOS" }.into(),
         database_ready: true,
         account_count,
-        baidu_configured: config::BaiduConfig::load().is_ok(),
-        tmdb_configured: config::TmdbConfig::load().is_ok(),
-        mpv_available: true, // libmpv is linked; load failure prevents startup.
+        baidu_configured,
+        tmdb_configured,
+        mpv_available: player::is_available(),
     })
 }
 
@@ -253,7 +261,7 @@ pub(crate) async fn scan_source(state: &AppState, source_id: &str) -> Result<Sca
                 &stored.account.endpoint,
                 &source.remote_root,
                 stored.account.username.as_deref().unwrap_or_default(),
-                &token,
+                token.as_str(),
                 64,
                 20_000,
                 &source.kind,
@@ -265,7 +273,7 @@ pub(crate) async fn scan_source(state: &AppState, source_id: &str) -> Result<Sca
                 direct::scan_root(
                     &stored.account.provider,
                     &stored.account.id,
-                    &token,
+                    token.as_str(),
                     &source.remote_root,
                     &source.kind,
                     5_000,

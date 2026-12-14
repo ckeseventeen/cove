@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ListVideo, LoaderCircle, Pause, PictureInPicture2, Play, Volume1, Volume2, VolumeX } from "lucide-react";
+import { Captions, ListVideo, LoaderCircle, Pause, PictureInPicture2, Play, Sparkles, Trash2, Volume1, Volume2, VolumeX } from "lucide-react";
 import { cleanWorkTitle, compareSeasons, displayTitleOf, episodeLabel, episodeNumberOf, episodeOf, lookupNameOf, seasonLabel, seasonOf, videoQueue } from "../lib/media";
 import { formatClock } from "../lib/format";
 import { isEditableTarget, onMenuAction, showContextMenu, type MenuEntry } from "../lib/native";
 import { onlyPrimaryKey, shortcutLabel } from "../lib/platform";
 import {
+  cancelAiSubtitles,
   controlPlayer,
+  deleteAiSubtitles,
+  generateAiSubtitles,
+  getAiSubtitleStatus,
   getCachedAiSubtitles,
   getCurrentPlayerFile,
   getMovieMetadata,
@@ -13,15 +17,30 @@ import {
   getPlayerStatus,
   isOpenCancelled,
   listMediaFiles,
+  onAiSubtitlesProgress,
   openNativePlayer,
   onPlayerFloating,
   setNowPlayingInfo,
   subscribePlayer,
+  type AiSubtitleConfig,
   type MediaFile,
   type MovieMetadata,
   type PlayerStatus,
+  type PlayerTrack,
+  type SubtitleProgress,
+  type SubtitleResult,
 } from "../lib/nimbus";
-import { formatSpeed, SPEEDS, stepSpeed, trackLabel, unmuteVolume } from "../lib/playback";
+import {
+  clampSubDelay,
+  clampSubScale,
+  formatSpeed,
+  formatSubDelay,
+  formatSubScale,
+  SPEEDS,
+  stepSpeed,
+  trackLabel,
+  unmuteVolume,
+} from "../lib/playback";
 import { Slider } from "../ui/controls";
 import { isModalOpen, useTopmostEscape } from "../ui/Sheet";
 import { AiSubtitlesSheet } from "./AiSubtitlesSheet";
@@ -108,6 +127,135 @@ function EpisodePanel({
   );
 }
 
+/** Subtitle track selector, timing/size tuner, and smart subtitle actions above the HUD. */
+function SubtitlePanel({
+  tracks,
+  subDelay,
+  subScale,
+  cachedSrt,
+  aiProgress,
+  aiError,
+  onSelectTrack,
+  onDelay,
+  onScale,
+  onOpenAi,
+  onCancelAi,
+  onDeleteAi,
+  onClose,
+}: {
+  tracks: PlayerTrack[];
+  subDelay: number;
+  subScale: number;
+  cachedSrt: string | null;
+  aiProgress: SubtitleProgress | null;
+  aiError: string | null;
+  onSelectTrack: (trackId: number) => void;
+  onDelay: (seconds: number) => void;
+  onScale: (scale: number) => void;
+  onOpenAi: () => void;
+  onCancelAi: () => void;
+  onDeleteAi: () => void;
+  onClose: () => void;
+}) {
+  useTopmostEscape(true, onClose);
+  const anySelected = tracks.some((track) => track.selected);
+
+  return (
+    <div className="episode-panel subtitle-panel" role="dialog" aria-label="字幕设置">
+      <div className="episode-header">
+        <strong>字幕</strong>
+        <span>{aiProgress ? `AI 生成中 ${aiProgress.percent}%` : cachedSrt ? "含 AI 缓存字幕" : `${tracks.length} 条轨道`}</span>
+      </div>
+
+      {aiProgress && (
+        <div className="subtitle-ai-banner">
+          <div className="subtitle-ai-row">
+            <span>
+              <LoaderCircle className="spin" size={12} />
+              <span className="truncate">{aiProgress.message}</span>
+            </span>
+            <button type="button" className="hud-chip-btn" onClick={onCancelAi}>
+              取消
+            </button>
+          </div>
+          <div className="subtitle-ai-bar">
+            <span style={{ width: `${Math.max(3, Math.min(100, aiProgress.percent))}%` }} />
+          </div>
+        </div>
+      )}
+
+      {!aiProgress && aiError && <div className="subtitle-ai-error">{aiError}</div>}
+
+      <div className="episode-list subtitle-tracks">
+        <button aria-current={!anySelected} onClick={() => onSelectTrack(-1)}>
+          <span className="truncate">关闭字幕</span>
+        </button>
+        {tracks.map((track) => (
+          <button key={track.id} aria-current={track.selected} onClick={() => onSelectTrack(track.id)}>
+            <span className="truncate">{trackLabel(track, "字幕")}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="subtitle-adjust">
+        <div className="subtitle-adjust-row">
+          <span>时间偏移</span>
+          <div className="subtitle-stepper">
+            <button type="button" onClick={() => onDelay(clampSubDelay(subDelay - 0.5))}>
+              −0.5s
+            </button>
+            <button
+              type="button"
+              className="subtitle-value"
+              disabled={Math.abs(subDelay) < 0.05}
+              title="恢复默认偏移 (0s)"
+              onClick={() => onDelay(0)}
+            >
+              {formatSubDelay(subDelay)}
+            </button>
+            <button type="button" onClick={() => onDelay(clampSubDelay(subDelay + 0.5))}>
+              +0.5s
+            </button>
+          </div>
+        </div>
+        <div className="subtitle-adjust-row">
+          <span>字幕字号</span>
+          <div className="subtitle-stepper">
+            <button type="button" onClick={() => onScale(clampSubScale(subScale - 0.1))}>
+              A−
+            </button>
+            <button
+              type="button"
+              className="subtitle-value"
+              disabled={Math.abs(subScale - 1) < 0.01}
+              title="恢复默认字号 (100%)"
+              onClick={() => onScale(1)}
+            >
+              {formatSubScale(subScale)}
+            </button>
+            <button type="button" onClick={() => onScale(clampSubScale(subScale + 0.1))}>
+              A+
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="subtitle-actions">
+        <button type="button" onClick={onOpenAi}>
+          <Sparkles size={13} />
+          {aiProgress ? "查看生成进度…" : cachedSrt ? "重新生成 AI 字幕…" : "生成 AI 字幕…"}
+        </button>
+        {cachedSrt && !aiProgress && (
+          <button type="button" className="danger" title="删除已生成的缓存 AI 字幕" onClick={onDeleteAi}>
+            <Trash2 size={13} />
+            删除缓存
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Transparent window that floats QuickTime-style controls over the native libmpv view. */
 export function VideoOverlay() {
   const [current, setCurrent] = useState<MediaFile | null>(null);
@@ -122,6 +270,7 @@ export function VideoOverlay() {
   const [switching, setSwitching] = useState(false);
   const [visible, setVisible] = useState(true);
   const [aiOpen, setAiOpen] = useState(false);
+  const [subtitlesOpen, setSubtitlesOpen] = useState(false);
   const [episodesOpen, setEpisodesOpen] = useState(false);
   // The floating mini-player (a small window above other apps), as the native side reports it.
   const [floating, setFloating] = useState(false);
@@ -153,10 +302,99 @@ export function VideoOverlay() {
   useEffect(() => onPlayerFloating(setFloating), []);
   const toggleFloating = () => void controlPlayer(floating ? "unfloat" : "float");
   const [cachedSrt, setCachedSrt] = useState<string | null>(null);
+  const [aiJobs, setAiJobs] = useState<Record<string, SubtitleProgress>>({});
+  const [aiErrors, setAiErrors] = useState<Record<string, string>>({});
+  const [aiResults, setAiResults] = useState<Record<string, SubtitleResult>>({});
   const [error, setError] = useState<string | null>(null);
   const hideTimer = useRef<number>();
   const clickTimer = useRef<number>();
   const switchRequest = useRef(0);
+
+  useEffect(() => {
+    return onAiSubtitlesProgress((next) => {
+      if (next.stage === "completed" || next.stage === "cancelled") {
+        setAiJobs((prev) => {
+          if (!prev[next.fileId]) return prev;
+          const copy = { ...prev };
+          delete copy[next.fileId];
+          return copy;
+        });
+        if (next.stage === "cancelled") {
+          setAiErrors((prev) => {
+            if (!prev[next.fileId]) return prev;
+            const copy = { ...prev };
+            delete copy[next.fileId];
+            return copy;
+          });
+        }
+      } else {
+        setAiJobs((prev) => ({ ...prev, [next.fileId]: next }));
+      }
+    });
+  }, []);
+
+  const startAi = async (fileId: string, config: AiSubtitleConfig) => {
+    setAiErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[fileId];
+      return copy;
+    });
+    setAiResults((prev) => {
+      const copy = { ...prev };
+      delete copy[fileId];
+      return copy;
+    });
+    setAiJobs((prev) => ({
+      ...prev,
+      [fileId]: { fileId, stage: "starting", percent: 3, message: "正在准备音频…" },
+    }));
+    try {
+      const result = await generateAiSubtitles(fileId, config);
+      setAiJobs((prev) => {
+        const copy = { ...prev };
+        delete copy[fileId];
+        return copy;
+      });
+      setAiResults((prev) => ({ ...prev, [fileId]: result }));
+      if (currentId.current === fileId) setCachedSrt(result.srtPath);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setAiJobs((prev) => {
+        const copy = { ...prev };
+        delete copy[fileId];
+        return copy;
+      });
+      if (message !== "已取消生成字幕") {
+        setAiErrors((prev) => ({ ...prev, [fileId]: message }));
+        throw cause;
+      }
+    }
+  };
+
+  const cancelAi = async (fileId: string) => {
+    await cancelAiSubtitles(fileId);
+    setAiJobs((prev) => {
+      if (!prev[fileId]) return prev;
+      const copy = { ...prev };
+      delete copy[fileId];
+      return copy;
+    });
+  };
+
+  const deleteAi = async (fileId: string) => {
+    await deleteAiSubtitles(fileId);
+    setAiResults((prev) => {
+      const copy = { ...prev };
+      delete copy[fileId];
+      return copy;
+    });
+    setAiErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[fileId];
+      return copy;
+    });
+    if (currentId.current === fileId) setCachedSrt(null);
+  };
 
   useEffect(() => {
     previousVolume.current = unmuteVolume(previousVolume.current, status);
@@ -218,6 +456,13 @@ export function VideoOverlay() {
         if (currentId.current === id) setCachedSrt(path);
       })
       .catch(() => undefined);
+    void getAiSubtitleStatus(id)
+      .then((progress) => {
+        if (progress && progress.stage !== "completed" && progress.stage !== "cancelled") {
+          setAiJobs((prev) => ({ ...prev, [id]: progress }));
+        }
+      })
+      .catch(() => undefined);
   }, [current?.id]);
 
   // Folder playlists win when playing from Files; otherwise the series the file belongs to.
@@ -267,7 +512,7 @@ export function VideoOverlay() {
     const reveal = () => {
       setVisible(true);
       window.clearTimeout(hideTimer.current);
-      if (!aiOpen && !episodesOpen && !status.paused && !status.eofReached && !interacting) {
+      if (!aiOpen && !episodesOpen && !subtitlesOpen && !status.paused && !status.eofReached && !interacting) {
         hideTimer.current = window.setTimeout(() => setVisible(false), 3000);
       }
     };
@@ -281,7 +526,7 @@ export function VideoOverlay() {
       window.removeEventListener("keydown", reveal);
       window.clearTimeout(hideTimer.current);
     };
-  }, [aiOpen, episodesOpen, status.paused, status.eofReached, interacting]);
+  }, [aiOpen, episodesOpen, subtitlesOpen, status.paused, status.eofReached, interacting]);
 
   const switchEpisode = async (file: MediaFile) => {
     if (switching) return;
@@ -415,6 +660,9 @@ export function VideoOverlay() {
 
   const audioTracks = status.tracks.filter((track) => track.kind === "audio");
   const subtitleTracks = status.tracks.filter((track) => track.kind === "sub");
+  const currentAiJob = aiJobs[current.id] ?? null;
+  const currentAiError = aiErrors[current.id] ?? null;
+  const currentAiResult = aiResults[current.id] ?? null;
   const VolumeIcon = status.volume === 0 ? VolumeX : status.volume < 50 ? Volume1 : Volume2;
   const shownError = error || status.error;
 
@@ -467,7 +715,22 @@ export function VideoOverlay() {
             action: () => void controlPlayer("subtitle", track.id),
           })),
           "separator",
-          { label: cachedSrt ? "重新生成 AI 字幕…" : "生成 AI 字幕…", action: () => setAiOpen(true) },
+          {
+            label: "字幕偏移与字号…",
+            action: () => {
+              setEpisodesOpen(false);
+              setSubtitlesOpen(true);
+            },
+          },
+          ...(currentAiJob
+            ? [
+                { label: `查看 AI 字幕进度（${currentAiJob.percent}%）…`, action: () => setAiOpen(true) },
+                { label: "取消生成 AI 字幕", action: () => void cancelAi(current.id) },
+              ]
+            : [
+                { label: cachedSrt ? "重新生成 AI 字幕…" : "生成 AI 字幕…", action: () => setAiOpen(true) },
+                ...(cachedSrt ? [{ label: "删除缓存 AI 字幕", action: () => void deleteAi(current.id) }] : []),
+              ]),
         ],
       },
       "separator",
@@ -483,9 +746,10 @@ export function VideoOverlay() {
         className="video-surface"
         aria-hidden="true"
         onClick={(event) => {
-          // The first click outside the episode picker only closes it.
-          if (episodesOpen) {
+          // The first click outside an open HUD popover only closes it.
+          if (episodesOpen || subtitlesOpen) {
             setEpisodesOpen(false);
+            setSubtitlesOpen(false);
             return;
           }
           if (event.detail === 1) {
@@ -563,12 +827,28 @@ export function VideoOverlay() {
             >
               {formatSpeed(status.speed || 1)}
             </button>
+            <button
+              className={`hud-text-button ${subtitlesOpen || currentAiJob || subtitleTracks.some((track) => track.selected) ? "active" : ""}`}
+              aria-expanded={subtitlesOpen}
+              aria-label={currentAiJob ? `字幕生成中 ${currentAiJob.percent}%` : "字幕设置"}
+              title={currentAiJob ? `${currentAiJob.message}（${currentAiJob.percent}%）` : "字幕轨道、偏移、大小与 AI 字幕"}
+              onClick={() => {
+                setEpisodesOpen(false);
+                setSubtitlesOpen((open) => !open);
+              }}
+            >
+              {currentAiJob ? <LoaderCircle className="spin" size={15} /> : <Captions size={16} />}
+              <span className="hud-text-label tabular">{currentAiJob ? `${currentAiJob.percent}%` : "字幕"}</span>
+            </button>
             {queue.length > 1 && (
               <button
                 className={`hud-text-button ${episodesOpen ? "active" : ""}`}
                 aria-expanded={episodesOpen}
                 title={isSeries ? "选集" : "同一文件夹中的视频"}
-                onClick={() => setEpisodesOpen((open) => !open)}
+                onClick={() => {
+                  setSubtitlesOpen(false);
+                  setEpisodesOpen((open) => !open);
+                }}
               >
                 <ListVideo size={16} />
                 <span className="hud-text-label">{isSeries ? "选集" : "列表"}</span>
@@ -613,14 +893,38 @@ export function VideoOverlay() {
         />
       )}
 
+      {subtitlesOpen && (
+        <SubtitlePanel
+          tracks={subtitleTracks}
+          subDelay={status.subDelay ?? 0}
+          subScale={status.subScale ?? 1}
+          cachedSrt={cachedSrt}
+          aiProgress={currentAiJob}
+          aiError={currentAiError}
+          onSelectTrack={(trackId) => void controlPlayer("subtitle", trackId)}
+          onDelay={(seconds) => void controlPlayer("sub_delay", seconds)}
+          onScale={(scale) => void controlPlayer("sub_scale", scale)}
+          onOpenAi={() => {
+            setSubtitlesOpen(false);
+            setAiOpen(true);
+          }}
+          onCancelAi={() => void cancelAi(current.id)}
+          onDeleteAi={() => void deleteAi(current.id)}
+          onClose={() => setSubtitlesOpen(false)}
+        />
+      )}
+
       {aiOpen && (
         <AiSubtitlesSheet
           file={current}
           cached={!!cachedSrt}
+          activeProgress={currentAiJob}
+          jobError={currentAiError}
+          jobResult={currentAiResult}
           onClose={() => setAiOpen(false)}
-          onGenerated={(fileId, path) => {
-            if (currentId.current === fileId) setCachedSrt(path);
-          }}
+          onStart={startAi}
+          onCancel={cancelAi}
+          onDelete={deleteAi}
         />
       )}
     </main>

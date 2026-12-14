@@ -155,8 +155,8 @@ pub(crate) async fn player_control(
             tokio::time::sleep(Duration::from_millis(800)).await;
         }
         let aspect = state.player.video_aspect().await.unwrap_or(16.0 / 9.0);
-        player::set_floating(&main, controls.as_ref(), floating, aspect)?;
-        let _ = window.app_handle().emit("player-floating", floating);
+        let resulting = player::set_floating(&main, controls.as_ref(), floating, aspect)?;
+        let _ = window.app_handle().emit("player-floating", resulting);
         return Ok(());
     }
     if action == "fullscreen" || action == "exit_fullscreen" {
@@ -167,8 +167,8 @@ pub(crate) async fn player_control(
         // In the mini-player, full screen (double-click, F) first brings the window back.
         if player::is_floating() {
             let controls = window.app_handle().get_webview_window("player-controls");
-            player::set_floating(&main, controls.as_ref(), false, 0.0)?;
-            let _ = window.app_handle().emit("player-floating", false);
+            let resulting = player::set_floating(&main, controls.as_ref(), false, 0.0)?;
+            let _ = window.app_handle().emit("player-floating", resulting);
             return Ok(());
         }
         let fullscreen = main

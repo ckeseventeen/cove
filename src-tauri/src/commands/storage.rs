@@ -1,10 +1,5 @@
 use super::super::*;
 
-const VIDEO_EXTS: &[&str] = &[
-    "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "flv", "wmv",
-];
-const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape"];
-
 #[tauri::command]
 pub(crate) async fn storage_play_file(
     account_id: String,
@@ -15,13 +10,9 @@ pub(crate) async fn storage_play_file(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<String> {
-    let extension = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
-    let media_kind = if VIDEO_EXTS.contains(&extension.as_str()) {
+    let media_kind = if crate::media_types::is_video(&name) {
         "movie"
-    } else if AUDIO_EXTS.contains(&extension.as_str()) {
+    } else if crate::media_types::is_audio(&name) {
         "music"
     } else {
         return Err(NimbusError::Validation("不支持直接播放该格式文件".into()));
@@ -57,7 +48,7 @@ pub(crate) async fn storage_play_file(
                     parent_dir
                 };
                 let (_, token) = commands::accounts::account_token(&account_id, &state).await?;
-                let items = direct::browse("baidu", &token, parent)
+                let items = direct::browse("baidu", &account_id, token.as_str(), parent)
                     .await
                     .unwrap_or_default();
                 items
@@ -117,18 +108,12 @@ pub(crate) async fn storage_play_file(
             if entry.is_dir {
                 continue;
             }
-            let ext = entry
-                .name
-                .rsplit_once('.')
-                .map(|(_, ext)| ext.to_ascii_lowercase())
-                .unwrap_or_default();
-            if !VIDEO_EXTS.contains(&ext.as_str()) && !AUDIO_EXTS.contains(&ext.as_str()) {
-                continue;
-            }
-            let sib_kind = if VIDEO_EXTS.contains(&ext.as_str()) {
+            let sib_kind = if crate::media_types::is_video(&entry.name) {
                 "movie"
-            } else {
+            } else if crate::media_types::is_audio(&entry.name) {
                 "music"
+            } else {
+                continue;
             };
             let (sib_remote, sib_cloud) = match provider.as_ref() {
                 Some(acc) if acc.provider == "baidu" => {
@@ -189,7 +174,7 @@ pub(crate) async fn storage_play_file(
 fn cloud_file_id(entry_id: Option<String>) -> Result<String> {
     entry_id
         .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && crate::direct::is_item_id(id))
         .ok_or_else(|| NimbusError::Validation("未能获取云盘文件信息，请刷新后重试".into()))
 }
 
@@ -287,6 +272,11 @@ mod file_flow_tests {
     fn cloud_playback_requires_a_file_id() {
         assert!(cloud_file_id(None).is_err());
         assert!(cloud_file_id(Some("  ".into())).is_err());
+        assert!(cloud_file_id(Some("../secret".into())).is_err());
+        assert!(cloud_file_id(Some("id?alt=json".into())).is_err());
+        assert!(cloud_file_id(Some("id#frag".into())).is_err());
+        assert!(cloud_file_id(Some("bad id".into())).is_err());
         assert_eq!(cloud_file_id(Some("abc".into())).unwrap(), "abc");
+        assert_eq!(cloud_file_id(Some("D4648F06C91D9D3D!54927".into())).unwrap(), "D4648F06C91D9D3D!54927");
     }
 }

@@ -55,6 +55,7 @@ pub fn run() {
                 .unwrap_or(app.path().app_data_dir()?);
             smb::init(&data_dir);
             offline::init(&data_dir);
+            ai_subtitles::init(&data_dir);
             let store = Store::open(&data_dir.join("nimbus_media.db"))
                 .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
             store
@@ -91,12 +92,8 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(500));
                 let mut last_save = std::time::Instant::now();
-                let poll_semaphore = tokio::sync::Semaphore::new(1);
                 loop {
                     interval.tick().await;
-                    let Ok(_permit) = poll_semaphore.try_acquire() else {
-                        continue;
-                    };
                     let state = handle.state::<AppState>();
                     if state.player.current_file_id().is_none() {
                         now_playing::sync(&state.player.cached_status(), |_| Default::default());
@@ -177,6 +174,12 @@ pub fn run() {
             commands::playback::player_playlist,
             ai_subtitles::ai_subtitles_cached,
             ai_subtitles::ai_subtitles_generate,
+            ai_subtitles::ai_subtitles_cancel,
+            ai_subtitles::ai_subtitles_delete,
+            ai_subtitles::ai_subtitles_status,
+            ai_subtitles::ai_subtitle_settings_get,
+            ai_subtitles::ai_subtitle_settings_save,
+            opener::open_external_url,
             commands::metadata::music_metadata,
             commands::metadata::movie_metadata,
             commands::transfers::entry_copy,
@@ -292,12 +295,13 @@ async fn run_self_test(app_handle: &tauri::AppHandle, path: &str) -> Result<()> 
     } else {
         "movie"
     };
+    let stored_path = paths::portable(std::path::Path::new(path));
     let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
     let state = app_handle.state::<AppState>();
     if media_types::is_document(&name) {
         let progress = documents::document_open(
             "local".into(),
-            path.into(),
+            stored_path.clone(),
             None,
             name,
             Some(size),
@@ -310,7 +314,7 @@ async fn run_self_test(app_handle: &tauri::AppHandle, path: &str) -> Result<()> 
     }
     let file_id = state
         .store
-        .ensure_media_file("local", path, Some(path), &name, kind, size)?;
+        .ensure_media_file("local", &stored_path, Some(&stored_path), &name, kind, size)?;
     commands::playback::player_open_native(file_id, Some(true), window.clone(), state.clone()).await?;
     let snapshot = state.player.status().await;
     eprintln!(

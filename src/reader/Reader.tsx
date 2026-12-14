@@ -45,6 +45,9 @@ export function Reader() {
 
   useEffect(() => {
     if (params.title) window.document.title = params.title;
+    setDocument(null);
+    setSizes([]);
+    setError("");
     const url = params.src ?? (isTauri() ? convertFileSrc(params.file) : "");
     const task = pdfjs.getDocument({
       url,
@@ -55,8 +58,14 @@ export function Reader() {
       isEvalSupported: false,
     });
     let cancelled = false;
+    let loadedDoc: PDFDocumentProxy | null = null;
     task.promise
       .then(async (loaded) => {
+        loadedDoc = loaded;
+        if (cancelled) {
+          void loaded.destroy();
+          return;
+        }
         const first = (await loaded.getPage(1)).getViewport({ scale: 1 });
         if (cancelled) return;
         // Every page starts out the size of the first; a page that differs corrects it when drawn.
@@ -68,7 +77,8 @@ export function Reader() {
       });
     return () => {
       cancelled = true;
-      void task.destroy();
+      setDocument((previous) => (previous === loadedDoc ? null : previous));
+      void (loadedDoc ? loadedDoc.destroy() : task.destroy());
     };
   }, [params]);
 

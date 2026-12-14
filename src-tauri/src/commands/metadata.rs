@@ -88,12 +88,12 @@ pub(crate) fn looks_like_episode(stem: &str) -> bool {
     let ep_episode = bytes.iter().enumerate().any(|(index, value)| {
         if (index == 0 || !bytes[index - 1].is_ascii_alphabetic()) && *value == b'e' {
             let rem = &lower[index..];
-            if rem.starts_with("episode") {
-                let rest = rem[7..].trim_start_matches([' ', '.', '_', '-']);
-                rest.chars().next().map_or(false, |c| c.is_ascii_digit())
-            } else if rem.starts_with("ep") {
-                let rest = rem[2..].trim_start_matches([' ', '.', '_', '-']);
-                rest.chars().next().map_or(false, |c| c.is_ascii_digit())
+            if let Some(stripped) = rem.strip_prefix("episode") {
+                let rest = stripped.trim_start_matches([' ', '.', '_', '-']);
+                rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            } else if let Some(stripped) = rem.strip_prefix("ep") {
+                let rest = stripped.trim_start_matches([' ', '.', '_', '-']);
+                rest.chars().next().is_some_and(|c| c.is_ascii_digit())
             } else {
                 false
             }
@@ -121,9 +121,7 @@ pub(crate) fn looks_like_episode(stem: &str) -> bool {
             .split('【')
             .nth(1)
             .and_then(|s| s.split('】').next())
-            .map_or(false, |s| {
-                !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
-            });
+            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
     season_episode
         || ep_episode
         || e_episode
@@ -159,14 +157,14 @@ pub(crate) fn episode_title(stem: &str) -> Option<&str> {
         }
         if (index == 0 || !bytes[index - 1].is_ascii_alphabetic()) && *value == b'e' {
             let rem = &lower[index..];
-            if rem.starts_with("episode") {
-                let rest = rem[7..].trim_start_matches([' ', '.', '_', '-']);
-                if rest.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+            if let Some(stripped) = rem.strip_prefix("episode") {
+                let rest = stripped.trim_start_matches([' ', '.', '_', '-']);
+                if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                     return Some(index);
                 }
-            } else if rem.starts_with("ep") {
-                let rest = rem[2..].trim_start_matches([' ', '.', '_', '-']);
-                if rest.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+            } else if let Some(stripped) = rem.strip_prefix("ep") {
+                let rest = stripped.trim_start_matches([' ', '.', '_', '-']);
+                if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                     return Some(index);
                 }
             } else if index + 1 < bytes.len() && bytes[index + 1].is_ascii_digit() {
@@ -273,9 +271,10 @@ pub(crate) fn launch_movies(
     store: &Store,
 ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
     let mut movies = store.cached_movies()?;
+    let overrides = store.list_metadata_overrides()?;
     let ids = movies.keys().cloned().collect::<Vec<_>>();
     for id in ids {
-        let Ok(Some(name)) = store.metadata_override(&id) else {
+        let Some(name) = overrides.get(&id) else {
             continue;
         };
         let Some(metadata) = movies.get_mut(&id) else {

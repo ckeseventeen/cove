@@ -27,7 +27,7 @@ pub(crate) async fn entry_copy(
         }
         ("baidu", "baidu") if source_account_id == destination_account_id => {
             let (_, token) = account_token(&source_account_id, &state).await?;
-            direct::copy_baidu(&token, &source_path, &destination_path).await
+            direct::copy_baidu(token.as_str(), &source_path, &destination_path).await
         }
         ("baidu", "local") => {
             let (_, token) = account_token(&source_account_id, &state).await?;
@@ -39,7 +39,7 @@ pub(crate) async fn entry_copy(
             let target =
                 local_storage::destination_for_new_entry(&destination_path, name, source_is_dir)?;
             direct::download_baidu_entry(
-                &token,
+                token.as_str(),
                 &source_path,
                 source_entry_id.parse().ok(),
                 source_is_dir,
@@ -48,13 +48,12 @@ pub(crate) async fn entry_copy(
             .await
         }
         ("local", "baidu") => {
+            let source = crate::paths::native(&source_path);
+            if !source.is_absolute() {
+                return Err(NimbusError::Validation("本地文件路径无效".into()));
+            }
             let (_, token) = account_token(&destination_account_id, &state).await?;
-            direct::upload_baidu_entry(
-                &token,
-                &crate::paths::native(&source_path),
-                &destination_path,
-            )
-            .await
+            direct::upload_baidu_entry(token.as_str(), &source, &destination_path).await
         }
         _ => Err(NimbusError::Validation(
             "当前版本暂不支持这两个存储源之间复制".into(),
@@ -70,7 +69,7 @@ pub(crate) async fn folder_create(
     state: State<'_, AppState>,
 ) -> Result<()> {
     let name = name.trim().to_owned();
-    if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains(['/', '\0']) {
+    if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains(['/', '\\', '\0']) {
         return Err(NimbusError::Validation("文件夹名称无效".into()));
     }
     let account = state.store.get_account(&account_id)?;
@@ -83,7 +82,7 @@ pub(crate) async fn folder_create(
         }
         "baidu" => {
             let (_, token) = account_token(&account_id, &state).await?;
-            direct::create_baidu_folder(&token, &parent_path, &name).await?;
+            direct::create_baidu_folder(token.as_str(), &parent_path, &name).await?;
             Ok(())
         }
         _ => Err(NimbusError::Validation(

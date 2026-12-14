@@ -286,3 +286,91 @@ fn sync_files_round_trip_through_json() {
     let older: SyncFile = serde_json::from_str(r#"{"version":1,"device":"x","deviceName":"X","extra":true}"#).unwrap();
     assert!(older.sources.is_empty());
 }
+
+#[test]
+fn apply_all_tombstones_beat_older_sources_regardless_of_order() {
+    let mac = Computer::new();
+    let ipad = Computer::new();
+    let pc = Computer::new();
+
+    let source = mac.source("/电影");
+    sql(&mac.store, &format!("UPDATE media_sources SET created_at = 100 WHERE id = '{}'", source.id));
+    let mac_sync = mac.export("mac");
+
+    // ipad saw the source and deleted it later at t = 200.
+    sql(
+        &ipad.store,
+        &format!("INSERT INTO sync_deleted (kind, key, deleted_at) VALUES ('source', '{DAV}\tmovie\t/电影', 200)"),
+    );
+    let ipad_sync = ipad.export("ipad");
+
+    let applied = pc
+        .store
+        .transaction(|transaction| apply_all(transaction, &[mac_sync, ipad_sync]))
+        .unwrap();
+    assert!(applied.new_sources.is_empty());
+    assert!(pc.store.list_media_sources().unwrap().is_empty());
+}
+
+#[test]
+fn missing_song_playlist_sync_is_noop_when_nothing_changed() {
+    let mac = Computer::new();
+    let pc = Computer::new();
+
+    let mac_music = mac.source("/音乐");
+    let songs = mac.scan(&mac_music, &["a.mp3", "b.mp3"]);
+    mac.store
+        .transaction(|t| {
+            t.execute(
+                "INSERT INTO playlists (id, name, created_at, updated_at) VALUES ('pl-1', '夜曲', 1000, 2000)",
+                [],
+            )?;
+            t.execute(
+                "INSERT INTO playlist_items (playlist_id, file_id, position) VALUES ('pl-1', ?1, 0)",
+                [&songs[0]],
+            )?;
+            t.execute(
+                "INSERT INTO playlist_items (playlist_id, file_id, position) VALUES ('pl-1', ?1, 1)",
+                [&songs[1]],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mac_sync = mac.export("mac");
+
+    // pc only has a.mp3 scanned so far.
+    let pc_music = pc.source("/音乐");
+    pc.scan(&pc_music, &["a.mp3"]);
+    let first = pc.store.transaction(|t| apply_all(t, std::slice::from_ref(&mac_sync))).unwrap();
+    assert!(first.changed);
+
+    // Repeating with the same remote state and same missing songs must not mark changed.
+    let second = pc.store.transaction(|t| apply_all(t, std::slice::from_ref(&mac_sync))).unwrap();
+    assert!(!second.changed);
+
+    // Once b.mp3 is scanned locally, the next round completes the playlist.
+    pc.scan(&pc_music, &["a.mp3", "b.mp3"]);
+    let third = pc.store.transaction(|t| apply_all(t, std::slice::from_ref(&mac_sync))).unwrap();
+    assert!(third.changed);
+    let count: i64 = pc
+        .store
+        .transaction(|t| Ok(t.query_row("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = 'pl-1'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn parse_devices_reads_three_tuple_and_legacy_two_tuple() {
+    assert_eq!(
+        parse_devices(r#"[["dev-1","MacBook",100],["dev-2","MacBook",200]]"#),
+        vec![
+            SyncDevice { id: "dev-1".into(), name: "MacBook".into(), synced_at: 100 },
+            SyncDevice { id: "dev-2".into(), name: "MacBook".into(), synced_at: 200 },
+        ]
+    );
+    assert_eq!(
+        parse_devices(r#"[["MacBook",100]]"#),
+        vec![SyncDevice { id: String::new(), name: "MacBook".into(), synced_at: 100 }]
+    );
+}
+
