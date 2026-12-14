@@ -111,9 +111,11 @@ void nimbus_pdf_open(const char *path, const char *title, const char *key, int p
         if (![window setFrameUsingName:@"CovePdfReader"]) [window center];
         [controller showWindow:nil];
 
-        NSInteger target = MAX(0, MIN((NSInteger)page, (NSInteger)document.pageCount - 1));
-        PDFPage *start = [document pageAtIndex:target];
-        if (start) [pdfView goToPage:start];
+        if (document.pageCount > 0) {
+            NSInteger target = MAX(0, MIN((NSInteger)page, (NSInteger)document.pageCount - 1));
+            PDFPage *start = [document pageAtIndex:target];
+            if (start) [pdfView goToPage:start];
+        }
         [[NSNotificationCenter defaultCenter] addObserver:controller
                                                  selector:@selector(pageChanged:)
                                                      name:PDFViewPageChangedNotification

@@ -68,7 +68,7 @@ fn complete_scan_hides_missing_but_restores_same_identity_and_progress() {
     let source = f.source("parent");
     let b = file("b.mkv");
     f.store
-        .replace_source_files(&source, &[b.clone()], true)
+        .replace_source_files(&source, std::slice::from_ref(&b), true)
         .unwrap();
     f.store
         .save_playback_progress(&b.id, 30.0, 100.0, 1.0)
@@ -88,7 +88,7 @@ fn overlapping_sources_keep_membership_after_removal() {
     let child = f.source("child");
     let a = file("a.mkv");
     f.store
-        .replace_source_files(&parent, &[a.clone()], true)
+        .replace_source_files(&parent, std::slice::from_ref(&a), true)
         .unwrap();
     f.store
         .replace_source_files(&child, &[file("a.mkv")], true)
@@ -119,7 +119,7 @@ fn account_removal_cleans_metadata() {
     let source = f.source("source");
     let a = file("a.mkv");
     f.store
-        .replace_source_files(&source, &[a.clone()], true)
+        .replace_source_files(&source, std::slice::from_ref(&a), true)
         .unwrap();
     f.store.save_metadata(&a.id, "movie-v4", "{}").unwrap();
     f.store.delete_account("local").unwrap();
@@ -135,7 +135,7 @@ fn migration_is_repeatable_and_retains_progress() {
     let source = f.source("source");
     let a = file("a.mkv");
     f.store
-        .replace_source_files(&source, &[a.clone()], true)
+        .replace_source_files(&source, std::slice::from_ref(&a), true)
         .unwrap();
     f.store
         .save_playback_progress(&a.id, 42.0, 100.0, 1.25)
@@ -292,8 +292,8 @@ fn webdav_libraries_move_to_decoded_paths_and_keep_progress() {
         cloud_path: Some("/dav/%E7%94%B5%E5%BD%B1/%E7%AC%AC01%E9%9B%86.mkv".into()),
         ..file("第01集.mkv")
     };
-    f.store.replace_source_files(&movies, &[episode.clone()], true).unwrap();
-    f.store.replace_source_files(&twin, &[episode.clone()], true).unwrap();
+    f.store.replace_source_files(&movies, std::slice::from_ref(&episode), true).unwrap();
+    f.store.replace_source_files(&twin, std::slice::from_ref(&episode), true).unwrap();
     f.store.save_playback_progress(&episode.id, 1200.0, 3000.0, 1.0).unwrap();
     // Played from Files before the fix: a bare server path as its address.
     let played = f
@@ -369,16 +369,16 @@ fn webdav_migration_keeps_the_first_folder_and_the_progress_of_broken_copies() {
         ..file("a b.mkv")
     };
     let original = scanned("https://nas.example.com/Movies/a%20b.mkv");
-    f.store.replace_source_files(&first, &[original.clone()], true).unwrap();
+    f.store.replace_source_files(&first, std::slice::from_ref(&original), true).unwrap();
     f.store.save_playback_progress(&original.id, 1200.0, 3000.0, 1.0).unwrap();
-    f.store.create_playlist("list", "片单", &[original.id.clone()]).unwrap();
+    f.store.create_playlist("list", "片单", std::slice::from_ref(&original.id)).unwrap();
     f.store.save_metadata_override(&original.id, "Heat").unwrap();
     // Played from Files before the fix, which broke its address, then scanned again.
     f.store
         .ensure_media_file("nas", "/Movies/a%20b.mkv", Some("/Movies/a%20b.mkv"), "a b.mkv", "movie", 1)
         .unwrap();
     let rescanned = scanned("https://nas.example.com/Movies/a%20b.mkv");
-    f.store.replace_source_files(&first, &[rescanned.clone()], true).unwrap();
+    f.store.replace_source_files(&first, std::slice::from_ref(&rescanned), true).unwrap();
     assert_eq!(f.store.playback_progress(&rescanned.id).unwrap(), None);
     f.store
         .connection
@@ -396,7 +396,7 @@ fn webdav_migration_keeps_the_first_folder_and_the_progress_of_broken_copies() {
     assert_eq!(files[0].cloud_path.as_deref(), Some("/Movies/a b.mkv"));
     assert!(store.get_media_file(&original.id).is_err());
     assert_eq!(store.playback_progress(&rescanned.id).unwrap(), Some((1200.0, 1.0)));
-    assert_eq!(store.list_playlists().unwrap()[0].file_ids, [rescanned.id.clone()]);
+    assert_eq!(store.list_playlists().unwrap()[0].file_ids, std::slice::from_ref(&rescanned.id));
     assert_eq!(store.metadata_override(&rescanned.id).unwrap().as_deref(), Some("Heat"));
 }
 

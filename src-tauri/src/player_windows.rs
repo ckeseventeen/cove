@@ -270,6 +270,18 @@ pub fn create_player(view: usize, ipc: &Path, log_path: &Path) -> Result<usize> 
     Ok(handle as usize)
 }
 
+pub fn destroy_player(handle: usize, _view: Option<usize>) {
+    if handle != 0 {
+        if let Ok(mpv) = mpv() {
+            unsafe { (mpv.terminate_destroy)(handle as *mut MpvHandle) };
+        }
+    }
+}
+
+pub fn is_available() -> bool {
+    mpv().is_ok()
+}
+
 /// Where the window was before it became the mini-player.
 struct Docked {
     position: PhysicalPosition<i32>,
@@ -304,13 +316,13 @@ fn window_error(error: tauri::Error) -> NimbusError {
 
 /// Float the video window as a mini-player in the corner of its screen, above other windows and
 /// keeping the video's shape (`aspect` = width / height), or put it back where it was.
-pub fn set_floating(parent: &WebviewWindow, child: Option<&WebviewWindow>, floating: bool, aspect: f64) -> Result<()> {
+pub fn set_floating(parent: &WebviewWindow, child: Option<&WebviewWindow>, floating: bool, aspect: f64) -> Result<bool> {
     if floating == is_floating() {
-        return Ok(());
+        return Ok(is_floating());
     }
     if floating {
         if parent.is_fullscreen().unwrap_or(false) {
-            return Ok(());
+            return Ok(is_floating());
         }
         let docked = Docked {
             position: parent.outer_position().map_err(window_error)?,
@@ -343,7 +355,7 @@ pub fn set_floating(parent: &WebviewWindow, child: Option<&WebviewWindow>, float
         *FLOATING.lock() = Some(docked);
     } else {
         let Some(docked) = FLOATING.lock().take() else {
-            return Ok(());
+            return Ok(is_floating());
         };
         parent.set_always_on_top(false).map_err(window_error)?;
         if let Some(child) = child {
@@ -356,7 +368,7 @@ pub fn set_floating(parent: &WebviewWindow, child: Option<&WebviewWindow>, float
             parent.maximize().map_err(window_error)?;
         }
     }
-    Ok(())
+    Ok(is_floating())
 }
 
 /// Lay the controls window over the library window's client area, owned by it so it stays in

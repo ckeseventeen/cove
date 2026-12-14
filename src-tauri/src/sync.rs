@@ -295,8 +295,19 @@ pub(crate) fn export(transaction: &Transaction, device: &str, device_name: &str)
 }
 
 /// Merges another computer's file into this library; for each record the newer one wins.
+#[cfg(test)]
 pub(crate) fn apply(transaction: &Transaction, remote: &SyncFile) -> Result<Applied> {
+    apply_all(transaction, std::slice::from_ref(remote))
+}
+
+/// Merges multiple peers' sync files into this library, processing all tombstones first
+/// so an earlier creation record from one peer never resurrects or queues a scan for
+/// a source deleted by another peer.
+pub(crate) fn apply_all(transaction: &Transaction, others: &[SyncFile]) -> Result<Applied> {
     let mut applied = Applied::default();
+    if others.is_empty() {
+        return Ok(applied);
+    }
     // Account identities here, and the files on those accounts by path.
     let mut accounts: HashMap<String, String> = HashMap::new();
     for (identity, id) in rows(
@@ -331,165 +342,202 @@ pub(crate) fn apply(transaction: &Transaction, remote: &SyncFile) -> Result<Appl
             .optional()?)
     };
 
-    for record in &remote.deleted {
-        transaction.execute(
-            "INSERT INTO sync_deleted (kind, key, deleted_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT (kind, key) DO UPDATE SET deleted_at = max(deleted_at, excluded.deleted_at)",
-            params![record.kind, record.key, record.deleted_at],
-        )?;
-        let parts: Vec<&str> = record.key.split('\t').collect();
-        let changed = match (record.kind.as_str(), parts.as_slice()) {
-            ("source", [account, kind, root]) => match accounts.get(*account) {
-                Some(account) => {
-                    let ids = {
-                        let mut statement = transaction.prepare(
-                            "SELECT id FROM media_sources WHERE account_id = ?1 AND kind = ?2 AND remote_root = ?3 AND created_at <= ?4",
-                        )?;
-                        let ids = statement.query_map(params![account, kind, root, record.deleted_at], |row| row.get::<_, String>(0))?;
-                        ids.collect::<std::result::Result<Vec<_>, _>>()?
-                    };
-                    for id in &ids {
-                        transaction.execute("DELETE FROM source_files WHERE source_id = ?1", [id])?;
-                        transaction.execute("DELETE FROM media_sources WHERE id = ?1", [id])?;
+    for remote in others {
+        for record in &remote.deleted {
+            transaction.execute(
+                "INSERT INTO sync_deleted (kind, key, deleted_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (kind, key) DO UPDATE SET deleted_at = max(deleted_at, excluded.deleted_at)",
+                params![record.kind, record.key, record.deleted_at],
+            )?;
+            let parts: Vec<&str> = record.key.split('\t').collect();
+            let changed = match (record.kind.as_str(), parts.as_slice()) {
+                ("source", [account, kind, root]) => match accounts.get(*account) {
+                    Some(account) => {
+                        let ids = {
+                            let mut statement = transaction.prepare(
+                                "SELECT id FROM media_sources WHERE account_id = ?1 AND kind = ?2 AND remote_root = ?3 AND created_at <= ?4",
+                            )?;
+                            let ids = statement.query_map(params![account, kind, root, record.deleted_at], |row| row.get::<_, String>(0))?;
+                            ids.collect::<std::result::Result<Vec<_>, _>>()?
+                        };
+                        for id in &ids {
+                            transaction.execute("DELETE FROM source_files WHERE source_id = ?1", [id])?;
+                            transaction.execute("DELETE FROM media_sources WHERE id = ?1", [id])?;
+                        }
+                        ids.len()
                     }
-                    ids.len()
-                }
-                None => 0,
-            },
-            ("progress", [account, path]) => match file(account, path) {
-                Some(id) => transaction.execute(
-                    "DELETE FROM playback_progress WHERE file_id = ?1 AND updated_at <= ?2",
-                    params![id, record.deleted_at],
+                    None => 0,
+                },
+                ("progress", [account, path]) => match file(account, path) {
+                    Some(id) => transaction.execute(
+                        "DELETE FROM playback_progress WHERE file_id = ?1 AND updated_at <= ?2",
+                        params![id, record.deleted_at],
+                    )?,
+                    None => 0,
+                },
+                ("playlist", _) => transaction.execute(
+                    "DELETE FROM playlists WHERE id = ?1 AND updated_at <= ?2",
+                    params![record.key, record.deleted_at],
                 )?,
-                None => 0,
-            },
-            ("playlist", _) => transaction.execute(
-                "DELETE FROM playlists WHERE id = ?1 AND updated_at <= ?2",
-                params![record.key, record.deleted_at],
-            )?,
-            _ => 0,
-        };
-        applied.changed |= changed > 0;
+                _ => 0,
+            };
+            applied.changed |= changed > 0;
+        }
     }
 
-    for record in &remote.sources {
-        let Some(account) = accounts.get(&record.account) else { continue };
-        if !matches!(record.kind.as_str(), "movie" | "music" | "document" | "course") {
-            continue;
+    for remote in others {
+        for record in &remote.sources {
+            let Some(account) = accounts.get(&record.account) else { continue };
+            if !matches!(record.kind.as_str(), "movie" | "music" | "document" | "course") {
+                continue;
+            }
+            let key = format!("{}\t{}\t{}", record.account, record.kind, record.root);
+            if deleted_at("source", &key)?.is_some_and(|at| at >= record.created_at) {
+                continue;
+            }
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM media_sources WHERE account_id = ?1 AND kind = ?2 AND remote_root = ?3)",
+                params![account, record.kind, record.root],
+                |row| row.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            transaction.execute(
+                "INSERT INTO media_sources (id, account_id, kind, remote_root, label, last_scan_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                params![id, account, record.kind, record.root, record.label, record.created_at],
+            )?;
+            applied.changed = true;
+            applied.new_sources.push(id);
         }
-        let key = format!("{}\t{}\t{}", record.account, record.kind, record.root);
-        if deleted_at("source", &key)?.is_some_and(|at| at >= record.created_at) {
-            continue;
+
+        for record in &remote.progress {
+            let Some(id) = file(&record.account, &record.path) else { continue };
+            let key = format!("{}\t{}", record.account, record.path);
+            if deleted_at("progress", &key)?.is_some_and(|at| at >= record.updated_at) {
+                continue;
+            }
+            let changed = transaction.execute(
+                "INSERT INTO playback_progress (file_id, position_sec, duration_sec, speed, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (file_id) DO UPDATE SET position_sec = excluded.position_sec,
+                   duration_sec = excluded.duration_sec, speed = excluded.speed, updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > playback_progress.updated_at",
+                params![id, record.position, record.duration, record.speed.clamp(0.25, 4.0), record.updated_at],
+            )?;
+            applied.changed |= changed > 0;
         }
+
+        for record in &remote.plays {
+            let Some(id) = file(&record.account, &record.path) else { continue };
+            let changed = transaction.execute(
+                "INSERT INTO play_history (file_id, play_count, last_played_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (file_id) DO UPDATE SET play_count = max(play_count, excluded.play_count),
+                   last_played_at = max(last_played_at, excluded.last_played_at)
+                 WHERE excluded.play_count > play_history.play_count OR excluded.last_played_at > play_history.last_played_at",
+                params![id, record.count, record.last_played_at],
+            )?;
+            applied.changed |= changed > 0;
+        }
+
+        for record in &remote.reading {
+            let Some(account) = accounts.get(&record.account) else { continue };
+            let changed = transaction.execute(
+                "INSERT INTO reading_progress (doc_key, account_id, path, entry_id, name, size, page, page_count, updated_at)
+                 VALUES (?1 || ':' || ?3, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (doc_key) DO UPDATE SET entry_id = excluded.entry_id, name = excluded.name,
+                   size = excluded.size, page = excluded.page, page_count = excluded.page_count,
+                   updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > reading_progress.updated_at",
+                params![
+                    account,
+                    account,
+                    record.path,
+                    record.entry_id,
+                    record.name,
+                    record.size,
+                    record.page,
+                    record.page_count,
+                    record.updated_at
+                ],
+            )?;
+            applied.changed |= changed > 0;
+        }
+
+        for record in &remote.playlists {
+            if deleted_at("playlist", &record.id)?.is_some_and(|at| at >= record.updated_at) {
+                continue;
+            }
+            let local: Option<(i64, String)> = transaction
+                .query_row(
+                    "SELECT updated_at, name FROM playlists WHERE id = ?1",
+                    [&record.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if local.as_ref().is_some_and(|(updated, _)| *updated >= record.updated_at) {
+                continue;
+            }
+            let mut resolved_ids = Vec::new();
+            let mut missing = false;
+            for item in &record.items {
+                let Some(file_id) = file(&item.account, &item.path) else {
+                    missing = true;
+                    continue;
+                };
+                if !resolved_ids.contains(&file_id) {
+                    resolved_ids.push(file_id);
+                }
+            }
+            let target_updated = if missing {
+                record.updated_at - 1
+            } else {
+                record.updated_at
+            };
+            if let Some((local_updated, local_name)) = &local {
+                if *local_updated == target_updated && *local_name == record.name {
+                    let existing_ids = {
+                        let mut statement = transaction.prepare(
+                            "SELECT file_id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC",
+                        )?;
+                        let list = statement.query_map([&record.id], |row| row.get::<_, String>(0))?;
+                        list.collect::<std::result::Result<Vec<_>, _>>()?
+                    };
+                    if existing_ids == resolved_ids {
+                        continue;
+                    }
+                }
+            }
+            transaction.execute(
+                "INSERT INTO playlists (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at",
+                params![record.id, record.name, record.created_at, target_updated],
+            )?;
+            transaction.execute("DELETE FROM playlist_items WHERE playlist_id = ?1", [&record.id])?;
+            for (position, file_id) in resolved_ids.iter().enumerate() {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO playlist_items (playlist_id, file_id, position) VALUES (?1, ?2, ?3)",
+                    params![record.id, file_id, position as i64],
+                )?;
+            }
+            applied.changed = true;
+        }
+    }
+
+    let mut kept_sources = Vec::with_capacity(applied.new_sources.len());
+    for id in applied.new_sources {
         let exists: bool = transaction.query_row(
-            "SELECT EXISTS (SELECT 1 FROM media_sources WHERE account_id = ?1 AND kind = ?2 AND remote_root = ?3)",
-            params![account, record.kind, record.root],
+            "SELECT EXISTS (SELECT 1 FROM media_sources WHERE id = ?1)",
+            [&id],
             |row| row.get(0),
         )?;
         if exists {
-            continue;
+            kept_sources.push(id);
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        transaction.execute(
-            "INSERT INTO media_sources (id, account_id, kind, remote_root, label, last_scan_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-            params![id, account, record.kind, record.root, record.label, record.created_at],
-        )?;
-        applied.changed = true;
-        applied.new_sources.push(id);
     }
-
-    for record in &remote.progress {
-        let Some(id) = file(&record.account, &record.path) else { continue };
-        let key = format!("{}\t{}", record.account, record.path);
-        if deleted_at("progress", &key)?.is_some_and(|at| at >= record.updated_at) {
-            continue;
-        }
-        let changed = transaction.execute(
-            "INSERT INTO playback_progress (file_id, position_sec, duration_sec, speed, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (file_id) DO UPDATE SET position_sec = excluded.position_sec,
-               duration_sec = excluded.duration_sec, speed = excluded.speed, updated_at = excluded.updated_at
-             WHERE excluded.updated_at > playback_progress.updated_at",
-            params![id, record.position, record.duration, record.speed.clamp(0.25, 4.0), record.updated_at],
-        )?;
-        applied.changed |= changed > 0;
-    }
-
-    for record in &remote.plays {
-        let Some(id) = file(&record.account, &record.path) else { continue };
-        let changed = transaction.execute(
-            "INSERT INTO play_history (file_id, play_count, last_played_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT (file_id) DO UPDATE SET play_count = max(play_count, excluded.play_count),
-               last_played_at = max(last_played_at, excluded.last_played_at)
-             WHERE excluded.play_count > play_history.play_count OR excluded.last_played_at > play_history.last_played_at",
-            params![id, record.count, record.last_played_at],
-        )?;
-        applied.changed |= changed > 0;
-    }
-
-    for record in &remote.reading {
-        let Some(account) = accounts.get(&record.account) else { continue };
-        let changed = transaction.execute(
-            "INSERT INTO reading_progress (doc_key, account_id, path, entry_id, name, size, page, page_count, updated_at)
-             VALUES (?1 || ':' || ?3, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (doc_key) DO UPDATE SET entry_id = excluded.entry_id, name = excluded.name,
-               size = excluded.size, page = excluded.page, page_count = excluded.page_count,
-               updated_at = excluded.updated_at
-             WHERE excluded.updated_at > reading_progress.updated_at",
-            params![
-                account,
-                account,
-                record.path,
-                record.entry_id,
-                record.name,
-                record.size,
-                record.page,
-                record.page_count,
-                record.updated_at
-            ],
-        )?;
-        applied.changed |= changed > 0;
-    }
-
-    for record in &remote.playlists {
-        if deleted_at("playlist", &record.id)?.is_some_and(|at| at >= record.updated_at) {
-            continue;
-        }
-        let local: Option<i64> = transaction
-            .query_row("SELECT updated_at FROM playlists WHERE id = ?1", [&record.id], |row| row.get(0))
-            .optional()?;
-        if local.is_some_and(|updated| updated >= record.updated_at) {
-            continue;
-        }
-        transaction.execute(
-            "INSERT INTO playlists (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at",
-            params![record.id, record.name, record.created_at, record.updated_at],
-        )?;
-        transaction.execute("DELETE FROM playlist_items WHERE playlist_id = ?1", [&record.id])?;
-        let mut position = 0i64;
-        let mut missing = false;
-        for item in &record.items {
-            let Some(file_id) = file(&item.account, &item.path) else {
-                missing = true;
-                continue;
-            };
-            position += transaction.execute(
-                "INSERT OR IGNORE INTO playlist_items (playlist_id, file_id, position) VALUES (?1, ?2, ?3)",
-                params![record.id, file_id, position],
-            )? as i64;
-        }
-        if missing {
-            // Some songs are not scanned here yet: stay a second older, so the next round fills them
-            // in, and this computer's copy never wins over the complete one.
-            transaction.execute(
-                "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
-                params![record.id, record.updated_at - 1],
-            )?;
-        }
-        applied.changed = true;
-    }
+    applied.new_sources = kept_sources;
     Ok(applied)
 }
 
@@ -545,11 +593,33 @@ fn device(transaction: &Transaction) -> Result<(String, String)> {
     Ok((id, name))
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncDevice {
+    id: String,
     name: String,
     synced_at: i64,
+}
+
+fn parse_devices(json: &str) -> Vec<SyncDevice> {
+    serde_json::from_str::<Vec<(String, String, i64)>>(json)
+        .map(|list| {
+            list.into_iter()
+                .map(|(id, name, synced_at)| SyncDevice { id, name, synced_at })
+                .collect()
+        })
+        .or_else(|_| {
+            serde_json::from_str::<Vec<(String, i64)>>(json).map(|list| {
+                list.into_iter()
+                    .map(|(name, synced_at)| SyncDevice {
+                        id: String::new(),
+                        name,
+                        synced_at,
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Serialize, Clone)]
@@ -578,18 +648,17 @@ pub(crate) fn status(state: &AppState) -> Result<SyncStatus> {
         if local {
             folder = crate::paths::native(&folder).to_string_lossy().into_owned();
         }
+        let devices = setting(transaction, "devices")?
+            .as_deref()
+            .map(parse_devices)
+            .unwrap_or_default();
         Ok(SyncStatus {
             account_id,
             folder,
             device_name,
             last_sync_at: setting(transaction, "last_sync_at")?.and_then(|value| value.parse().ok()),
             last_error: setting(transaction, "last_error")?,
-            devices: setting(transaction, "devices")?
-                .and_then(|json| serde_json::from_str::<Vec<(String, i64)>>(&json).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, synced_at)| SyncDevice { name, synced_at })
-                .collect(),
+            devices,
             running: RUNNING.try_lock().is_err(),
         })
     })
@@ -597,7 +666,8 @@ pub(crate) fn status(state: &AppState) -> Result<SyncStatus> {
 
 /// Turns sync on (an account and a folder on it) or off (no account).
 pub(crate) fn configure(state: &AppState, account_id: Option<String>, folder: String, device_name: String) -> Result<()> {
-    let mut folder = match folder.trim().trim_end_matches(['/', '\\']) {
+    let trimmed = folder.trim();
+    let mut folder = match trimmed.trim_end_matches(['/', '\\']) {
         "" => DEFAULT_FOLDER.to_owned(),
         folder if folder.starts_with('/') => folder.to_owned(),
         folder => format!("/{folder}"),
@@ -609,8 +679,12 @@ pub(crate) fn configure(state: &AppState, account_id: Option<String>, folder: St
         }
         if account.provider == "local" {
             // Typed as this system writes paths, such as C:\Users\me\OneDrive\Cove 同步.
-            let native = Path::new(folder.trim_start_matches('/').trim());
-            let native = if cfg!(windows) { native.to_path_buf() } else { Path::new("/").join(native) };
+            let native = if cfg!(windows) && (trimmed.starts_with(r"\\") || trimmed.starts_with("//")) {
+                Path::new(trimmed.trim_end_matches(['/', '\\'])).to_path_buf()
+            } else {
+                let native = Path::new(folder.trim_start_matches('/').trim());
+                if cfg!(windows) { native.to_path_buf() } else { Path::new("/").join(native) }
+            };
             if !native.is_absolute() {
                 return Err(NimbusError::Validation("本机文件夹需要填写完整路径".into()));
             }
@@ -657,7 +731,7 @@ async fn identify_accounts(state: &AppState) {
             "smb" => Some(format!("smb:{}", endpoint.trim_end_matches('/').to_lowercase())),
             _ if current.is_some() => continue,
             _ => match crate::credentials::get(&state.store, &state.credentials, &id).await {
-                Ok((_, token)) => crate::direct::account_identity(&provider, &token).await.ok(),
+                Ok((_, token)) => crate::direct::account_identity(&provider, token.as_str()).await.ok(),
                 Err(_) => None,
             },
         };
@@ -709,9 +783,14 @@ impl Folder {
             "webdav" => {
                 let (stored, password) = crate::credentials::get(&state.store, &state.credentials, &self.account_id).await?;
                 let username = stored.account.username.clone().unwrap_or_default();
-                crate::webdav::make_folder(&stored.account.endpoint, &self.path, &username, &password).await?;
-                crate::webdav::browse(&stored.account.endpoint, &self.path, &username, &password)
-                    .await?
+                let entries = match crate::webdav::browse(&stored.account.endpoint, &self.path, &username, password.as_str()).await {
+                    Ok(entries) => entries,
+                    Err(_) => {
+                        crate::webdav::make_folder(&stored.account.endpoint, &self.path, &username, password.as_str()).await?;
+                        crate::webdav::browse(&stored.account.endpoint, &self.path, &username, password.as_str()).await?
+                    }
+                };
+                entries
                     .into_iter()
                     .filter(|entry| !entry.is_dir)
                     .map(|entry| Entry { name: entry.name, id: entry.id })
@@ -719,20 +798,20 @@ impl Folder {
             }
             _ => {
                 let (_, token) = crate::credentials::get(&state.store, &state.credentials, &self.account_id).await?;
-                let listed = match crate::direct::browse("baidu", &token, &self.path).await {
+                let listed = match crate::direct::browse("baidu", &self.account_id, token.as_str(), &self.path).await {
                     Ok(listed) => listed,
                     Err(NimbusError::Validation(_)) => {
                         // Not there yet; checking the parent keeps a second folder from being made.
                         let (parent, name) = self.path.trim_end_matches('/').rsplit_once('/').unwrap_or(("", &self.path));
                         let parent = if parent.is_empty() { "/" } else { parent };
-                        let exists = crate::direct::browse("baidu", &token, parent)
+                        let exists = crate::direct::browse("baidu", &self.account_id, token.as_str(), parent)
                             .await?
                             .into_iter()
                             .any(|entry| entry.is_dir && entry.name == name);
                         if exists {
                             return Err(NimbusError::Validation("无法读取百度网盘中的同步文件夹".into()));
                         }
-                        crate::direct::create_baidu_folder(&token, parent, name).await?;
+                        crate::direct::create_baidu_folder(token.as_str(), parent, name).await?;
                         Vec::new()
                     }
                     Err(error) => return Err(error),
@@ -756,12 +835,12 @@ impl Folder {
             "webdav" => {
                 let (stored, password) = crate::credentials::get(&state.store, &state.credentials, &self.account_id).await?;
                 let username = stored.account.username.clone().unwrap_or_default();
-                crate::webdav::read_file(&stored.account.endpoint, &self.path, &entry.name, &username, &password).await
+                crate::webdav::read_file(&stored.account.endpoint, &self.path, &entry.name, &username, password.as_str()).await
             }
             _ => {
                 let (_, token) = crate::credentials::get(&state.store, &state.credentials, &self.account_id).await?;
                 let fs_id = entry.id.parse().map_err(|_| NimbusError::Validation("百度文件缺少文件标识".into()))?;
-                crate::direct::read_baidu_file(&token, fs_id).await
+                crate::direct::read_baidu_file(token.as_str(), fs_id).await
             }
         }
     }
@@ -778,7 +857,7 @@ impl Folder {
             "webdav" => {
                 let (stored, password) = crate::credentials::get(&state.store, &state.credentials, &self.account_id).await?;
                 let username = stored.account.username.clone().unwrap_or_default();
-                crate::webdav::write_file(&stored.account.endpoint, &self.path, name, contents, &username, &password).await
+                crate::webdav::write_file(&stored.account.endpoint, &self.path, name, contents, &username, password.as_str()).await
             }
             _ => {
                 let (_, token) = crate::credentials::get(&state.store, &state.credentials, &self.account_id).await?;
@@ -787,7 +866,7 @@ impl Folder {
                 let local = directory.join(name);
                 tokio::fs::write(&local, contents).await?;
                 let remote = format!("{}/{}", self.path.trim_end_matches('/'), name);
-                let result = crate::direct::replace_baidu_file(&token, &local, &remote).await;
+                let result = crate::direct::replace_baidu_file(token.as_str(), &local, &remote).await;
                 let _ = tokio::fs::remove_dir_all(&directory).await;
                 result
             }
@@ -844,21 +923,33 @@ async fn run_with(
 
     let mut others = Vec::new();
     for entry in entries.iter().filter(|entry| entry.name != own) {
-        let contents = folder.read(state, entry).await?;
+        let contents = match folder.read(state, entry).await {
+            Ok(contents) => contents,
+            Err(error) => {
+                eprintln!("Cove sync skipped unreadable entry {}: {error}", entry.name);
+                continue;
+            }
+        };
         match serde_json::from_slice::<SyncFile>(&contents) {
             Ok(file) if file.version <= FORMAT && file.device != device => others.push(file),
             // A file from a newer Cove, or not a sync file: leave it alone.
             _ => continue,
         }
     }
-    let mut new_sources = Vec::new();
-    let mut changed = false;
-    for file in &others {
-        let applied = state.store.transaction(|transaction| apply(transaction, file))?;
-        changed |= applied.changed;
-        new_sources.extend(applied.new_sources);
-    }
-    let devices: Vec<(String, i64)> = others.iter().map(|file| (file.device_name.clone(), file.exported_at)).collect();
+    let applied = state.store.transaction(|transaction| {
+        let applied = apply_all(transaction, &others)?;
+        transaction.execute(
+            "DELETE FROM sync_deleted WHERE deleted_at < unixepoch() - 180 * 86400",
+            [],
+        )?;
+        Ok(applied)
+    })?;
+    let changed = applied.changed;
+    let new_sources = applied.new_sources;
+    let devices: Vec<(String, String, i64)> = others
+        .iter()
+        .map(|file| (file.device.clone(), file.device_name.clone(), file.exported_at))
+        .collect();
 
     let mut file = state.store.transaction(|transaction| export(transaction, device, device_name))?;
     let fingerprint = format!("{:x}", md5::compute(serde_json::to_vec(&file)?));

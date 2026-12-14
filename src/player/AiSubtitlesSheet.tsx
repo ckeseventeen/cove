@@ -1,151 +1,157 @@
 import { useEffect, useState } from "react";
-import { Check, CircleAlert, ExternalLink, LoaderCircle, Sparkles } from "lucide-react";
+import { Check, CircleAlert, ExternalLink, LoaderCircle, Sparkles, Trash2 } from "lucide-react";
 import {
-  generateAiSubtitles,
-  loadAiKey,
-  saveAiKey,
+  getAiSubtitleSettings,
+  openExternalUrl,
+  saveAiSubtitleSettings,
   type AiSubtitleConfig,
   type MediaFile,
   type SubtitleProgress,
+  type SubtitleResult,
 } from "../lib/nimbus";
-import { listen } from "@tauri-apps/api/event";
-import { aiEndpoint, savedKeyOwner } from "../lib/aiSubtitles";
-import { isTauri } from "../lib/native";
+import { AI_LANGUAGES, AI_PROVIDERS, aiEndpoint, savedKeyOwner, type AiProvider } from "../lib/aiSubtitles";
 import { SYSTEM } from "../lib/platform";
 import { Popup, Segmented } from "../ui/controls";
 import { Sheet } from "../ui/Sheet";
 
-type Provider = AiSubtitleConfig["provider"];
 type Mode = AiSubtitleConfig["mode"];
 type Scope = AiSubtitleConfig["scope"];
-
-const PROVIDERS: { value: Provider; label: string; model: string; keyUrl?: string; hint: string }[] = [
-  { value: "siliconflow", label: "硅基流动", model: "FunAudioLLM/SenseVoiceSmall", keyUrl: "https://cloud.siliconflow.cn/", hint: "国内网络可直接使用" },
-  { value: "groq", label: "Groq", model: "whisper-large-v3", keyUrl: "https://console.groq.com/keys", hint: "速度快，提供免费额度" },
-  { value: "openai", label: "OpenAI", model: "whisper-1", hint: "官方 Whisper 接口" },
-  { value: "custom", label: "自定义", model: "", hint: "兼容 OpenAI 的本地或自建服务" },
-];
-
-function stored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
-  try {
-    const value = localStorage.getItem(key);
-    return allowed.includes(value as T) ? (value as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function remember(key: string, value: string) {
-  try {
-    if (value) localStorage.setItem(key, value);
-    else localStorage.removeItem(key);
-  } catch {
-    // Preferences are best effort.
-  }
-}
 
 export function AiSubtitlesSheet({
   file,
   cached,
+  activeProgress,
+  jobError,
+  jobResult,
   onClose,
-  onGenerated,
+  onStart,
+  onCancel,
+  onDelete,
 }: {
   file: MediaFile;
   cached: boolean;
+  activeProgress: SubtitleProgress | null;
+  jobError: string | null;
+  jobResult: SubtitleResult | null;
   onClose: () => void;
-  onGenerated: (fileId: string, srtPath: string) => void;
+  onStart: (fileId: string, config: AiSubtitleConfig) => Promise<void>;
+  onCancel: (fileId: string) => Promise<void>;
+  onDelete: (fileId: string) => Promise<void>;
 }) {
-  const [provider, setProvider] = useState<Provider>(() => stored("cove_ai_provider", ["siliconflow", "groq", "openai", "custom"], "siliconflow"));
-  // Keys are kept per service, so switching service never sends one service's key to another.
-  const [keys, setKeys] = useState<Partial<Record<Provider, string>>>({});
-  const [baseUrl, setBaseUrl] = useState(() => localStorage.getItem("cove_ai_base_url") || "");
-  const [model, setModel] = useState(() => localStorage.getItem("cove_ai_model") || "");
-  const [mode, setMode] = useState<Mode>(() => stored("cove_ai_mode", ["original", "translate_zh", "bilingual"], "translate_zh"));
+  const [provider, setProvider] = useState<AiProvider>("siliconflow");
+  const [keys, setKeys] = useState<Partial<Record<AiProvider, string>>>({});
+  const [savedKeys, setSavedKeys] = useState<Record<string, boolean>>({});
+  const [baseUrl, setBaseUrl] = useState("");
+  const [model, setModel] = useState("");
+  const [mode, setMode] = useState<Mode>("translate_zh");
   const [scope, setScope] = useState<Scope>("preview");
-  const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState<SubtitleProgress | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [language, setLanguage] = useState("auto");
+  const [cancelling, setCancelling] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [deletedNotice, setDeletedNotice] = useState(false);
 
-  // Keys live in the Keychain; migrate any legacy plaintext copy once.
   useEffect(() => {
     let disposed = false;
-    const restore = async () => {
-      const legacy = localStorage.getItem("cove_ai_key");
-      if (legacy) {
-        await saveAiKey(legacy);
-        localStorage.removeItem("cove_ai_key");
+    const load = async () => {
+      // One-time migration of legacy plaintext key in localStorage into Keychain.
+      let legacy: string | null = null;
+      let owner: AiProvider | null = null;
+      try {
+        legacy = localStorage.getItem("cove_ai_key");
+        if (legacy) {
+          owner = savedKeyOwner(localStorage.getItem("cove_ai_key_provider"), localStorage.getItem("cove_ai_provider")) ?? "siliconflow";
+          await saveAiSubtitleSettings({ apiKeys: { [owner]: legacy } });
+          localStorage.removeItem("cove_ai_key");
+        }
+      } catch {
+        // Best-effort migration.
       }
-      const value = legacy || (await loadAiKey());
-      const recorded = localStorage.getItem("cove_ai_key_provider");
-      const owner = savedKeyOwner(recorded, localStorage.getItem("cove_ai_provider"));
-      if (!value || !owner) return;
-      if (!recorded) remember("cove_ai_key_provider", owner);
-      if (!disposed) setKeys((current) => (current[owner] ? current : { ...current, [owner]: value }));
+      const settings = await getAiSubtitleSettings();
+      if (disposed) return;
+      setProvider(settings.provider);
+      setMode(settings.mode);
+      setScope(settings.scope);
+      setLanguage(settings.language || "auto");
+      setBaseUrl(settings.customBaseUrl);
+      setModel(settings.customModel);
+      setSavedKeys(settings.savedKeys);
     };
-    void restore().catch(() => undefined);
+    void load().catch(() => undefined);
     return () => {
       disposed = true;
     };
   }, []);
 
-  useEffect(() => {
-    if (!isTauri()) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    listen<SubtitleProgress>("ai-subtitles-progress", (event) => {
-      if (!disposed && event.payload.fileId === file.id) setProgress(event.payload);
-    })
-      .then((off) => {
-        if (disposed) off();
-        else unlisten = off;
-      })
-      .catch(() => undefined);
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [file.id]);
-
-  const selected = PROVIDERS.find((item) => item.value === provider) ?? PROVIDERS[0];
+  const busy = !!activeProgress;
+  const selected = AI_PROVIDERS.find((item) => item.value === provider) ?? AI_PROVIDERS[0];
   const apiKey = keys[provider] ?? "";
   const setApiKey = (value: string) => setKeys((current) => ({ ...current, [provider]: value }));
+  const hasSavedKey = !!savedKeys[provider];
+  const canGenerate = !busy && !deleting && (Boolean(apiKey.trim()) || hasSavedKey || provider === "custom");
 
   const generate = async () => {
-    setBusy(true);
-    setError(null);
-    setSuccess(null);
-    setProgress({ fileId: file.id, stage: "starting", percent: 3, message: "正在准备音频…" });
-    remember("cove_ai_provider", provider);
-    remember("cove_ai_base_url", baseUrl);
-    remember("cove_ai_model", model);
-    remember("cove_ai_mode", mode);
+    setLocalError(null);
+    setDeletedNotice(false);
+    const trimmedKey = apiKey.trim();
     try {
-      if (apiKey.trim()) {
-        await saveAiKey(apiKey);
-        remember("cove_ai_key_provider", provider);
-      }
-      const result = await generateAiSubtitles(file.id, {
+      const updated = await saveAiSubtitleSettings({
         provider,
-        apiKey,
+        mode,
+        scope,
+        language,
+        ...(provider === "custom" ? { customBaseUrl: baseUrl.trim(), customModel: model.trim() } : {}),
+        ...(trimmedKey ? { apiKeys: { [provider]: trimmedKey } } : {}),
+      });
+      setSavedKeys(updated.savedKeys);
+      if (trimmedKey) setApiKey("");
+    } catch {
+      // Saving defaults/key may fail outside Tauri preview; still attempt generation or surface backend error.
+    }
+    try {
+      await onStart(file.id, {
+        provider,
+        apiKey: trimmedKey,
         baseUrl: aiEndpoint(provider, baseUrl),
-        // Built-in services use their recommended model; only custom endpoints are configurable.
         model: provider === "custom" ? model.trim() || undefined : selected.model,
         mode,
         scope,
+        language,
       });
-      setSuccess(`已生成 ${result.segmentCount} 条字幕${result.applied ? "并加载到当前视频" : "，下次打开该视频时会自动加载"}。`);
-      onGenerated(result.fileId, result.srtPath);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setProgress(null);
-      setBusy(false);
+      setLocalError(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
+  const handleCancel = async () => {
+    setCancelling(true);
+    setLocalError(null);
+    try {
+      await onCancel(file.id);
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setDeleting(true);
+    setLocalError(null);
+    try {
+      await onDelete(file.id);
+      setDeletedNotice(true);
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const shownError = localError || jobError;
+
   return (
-    <Sheet onClose={busy ? () => undefined : onClose} labelledBy="ai-subtitles-title" width={460} centered dismissOnBackdrop={!busy}>
+    <Sheet onClose={onClose} labelledBy="ai-subtitles-title" width={480} centered dismissOnBackdrop={true}>
       <div className="sheet-header">
         <span className="glyph purple">
           <Sparkles size={16} />
@@ -154,22 +160,18 @@ export function AiSubtitlesSheet({
           <h2 className="sheet-title" id="ai-subtitles-title">
             生成 AI 字幕
           </h2>
-          <p className="sheet-subtitle">{cached ? "这个视频已有生成的字幕，可以重新生成。" : "识别对白并生成字幕文件。"}</p>
+          <p className="sheet-subtitle">{cached ? "这个视频已有生成的字幕，可以重新生成或清除缓存。" : "识别对白并生成字幕文件，支持关闭弹窗在后台继续。"}</p>
         </div>
       </div>
       <div className="sheet-body">
         <div className="form-grid">
           <label>服务</label>
           <div className="form-inline">
-            <Popup<Provider>
+            <Popup<AiProvider>
               ariaLabel="AI 服务"
               value={provider}
-              onChange={(value) => {
-                setProvider(value);
-                const next = PROVIDERS.find((item) => item.value === value);
-                if (next?.model) setModel(next.model);
-              }}
-              options={PROVIDERS.map((item) => ({ value: item.value, label: item.label }))}
+              onChange={setProvider}
+              options={AI_PROVIDERS.map((item) => ({ value: item.value, label: item.label }))}
             />
             <span className="secondary form-hint">{selected.hint}</span>
           </div>
@@ -180,15 +182,15 @@ export function AiSubtitlesSheet({
               className="field"
               type="password"
               value={apiKey}
-              placeholder={provider === "groq" ? "gsk_…" : "sk-…"}
+              placeholder={hasSavedKey ? "已在钥匙串中保存（留空则沿用，输入可更新）" : selected.placeholder}
               autoComplete="off"
-              data-autofocus
+              data-autofocus={!hasSavedKey ? true : undefined}
               onChange={(event) => setApiKey(event.target.value)}
             />
             {selected.keyUrl && (
-              <a className="form-link" href={selected.keyUrl} target="_blank" rel="noreferrer">
+              <button type="button" className="form-link" onClick={() => void openExternalUrl(selected.keyUrl!)}>
                 获取 {selected.label} 密钥 <ExternalLink size={11} />
-              </a>
+              </button>
             )}
           </div>
           {provider === "custom" && (
@@ -205,6 +207,13 @@ export function AiSubtitlesSheet({
               <input id="ai-model" className="field" value={model} placeholder="whisper-large-v3" onChange={(event) => setModel(event.target.value)} />
             </>
           )}
+          <label>源语言</label>
+          <Popup<string>
+            ariaLabel="视频源语言"
+            value={language}
+            onChange={setLanguage}
+            options={AI_LANGUAGES.map((item) => ({ value: item.value, label: item.label }))}
+          />
           <label>字幕语言</label>
           <Segmented<Mode>
             ariaLabel="字幕语言"
@@ -227,36 +236,60 @@ export function AiSubtitlesSheet({
             ]}
           />
         </div>
-        <p className="form-note">密钥保存在 {SYSTEM.systemKeychain}中。生成时会把音轨发送到所选服务，可能产生费用。</p>
-        {progress && (
+        <p className="form-note">密钥保存在 {SYSTEM.systemKeychain}中，可在“设置 › 服务 › 智能字幕”统一管理。生成时会把音轨发送到所选服务，可能产生费用。</p>
+        {activeProgress && (
           <div className="ai-progress">
             <div className="progress">
-              <span style={{ width: `${Math.max(3, Math.min(100, progress.percent))}%` }} />
+              <span style={{ width: `${Math.max(3, Math.min(100, activeProgress.percent))}%` }} />
             </div>
             <p className="secondary">
-              <LoaderCircle className="spin" size={12} /> {progress.message}
+              <LoaderCircle className="spin" size={12} /> {activeProgress.message}（{activeProgress.percent}%）
             </p>
           </div>
         )}
-        {success && (
+        {!activeProgress && jobResult && !deletedNotice && (
           <p className="form-success">
-            <Check size={14} /> {success}
+            <Check size={14} /> 已生成 {jobResult.segmentCount} 条字幕{jobResult.applied ? "并加载到当前视频" : "，下次打开该视频时会自动加载"}。
           </p>
         )}
-        {error && (
+        {deletedNotice && !activeProgress && (
+          <p className="form-note">已删除此视频的缓存 AI 字幕。</p>
+        )}
+        {shownError && (
           <p className="form-error">
-            <CircleAlert size={14} /> {error}
+            <CircleAlert size={14} /> {shownError}
           </p>
         )}
       </div>
       <div className="sheet-footer">
-        <button className="btn" disabled={busy} onClick={onClose}>
-          {success ? "完成" : "取消"}
-        </button>
-        <button className="btn prominent" disabled={busy || (!apiKey.trim() && provider !== "custom")} onClick={() => void generate()}>
-          {busy ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}
-          {busy ? "正在生成…" : cached ? "重新生成" : "生成"}
-        </button>
+        {busy ? (
+          <>
+            <button type="button" className="btn" onClick={onClose}>
+              后台运行
+            </button>
+            <button type="button" className="btn prominent" disabled={cancelling} onClick={() => void handleCancel()}>
+              {cancelling && <LoaderCircle className="spin" size={12} />}
+              取消生成
+            </button>
+          </>
+        ) : (
+          <>
+            {cached && (
+              <button type="button" className="btn" disabled={deleting} onClick={() => void handleDelete()}>
+                {deleting ? <LoaderCircle className="spin" size={12} /> : <Trash2 size={13} />}
+                删除缓存
+              </button>
+            )}
+            <div className="spacer" />
+            <button type="button" className="btn" onClick={onClose}>
+              {jobResult ? "完成" : "取消"}
+            </button>
+            <button type="button" className="btn prominent" disabled={!canGenerate} onClick={() => void generate()}>
+              <Sparkles size={13} />
+              {cached ? "重新生成" : "生成"}
+            </button>
+          </>
+        )}
       </div>
     </Sheet>
   );

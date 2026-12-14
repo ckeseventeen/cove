@@ -40,36 +40,6 @@ CREATE TABLE IF NOT EXISTS media_sources (
   UNIQUE (account_id, kind, remote_root)
 );
 
-CREATE TABLE IF NOT EXISTS media_items (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('movie', 'series', 'episode')),
-  title TEXT NOT NULL,
-  original_title TEXT,
-  year INTEGER,
-  overview TEXT,
-  rating REAL,
-  poster_path TEXT,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS media_editions (
-  media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
-  file_id TEXT NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
-  label TEXT,
-  PRIMARY KEY (media_id, file_id)
-);
-
-CREATE TABLE IF NOT EXISTS watch_progress (
-  media_id TEXT PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
-  position_sec REAL NOT NULL,
-  duration_sec REAL NOT NULL,
-  playback_state_json TEXT NOT NULL DEFAULT '{}',
-  completed INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS playback_progress (
   file_id TEXT PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
   position_sec REAL NOT NULL DEFAULT 0,

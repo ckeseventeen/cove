@@ -1,4 +1,4 @@
-/// Unified media file type classification used across all storage providers.
+//! Unified media file type classification used across all storage providers.
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "avi", "wmv", "flv", "webm", "ts", "m2ts", "rmvb", "rm", "mpg",
@@ -48,3 +48,14 @@ pub fn media_kind(name: &str) -> Option<&'static str> {
         None
     }
 }
+
+/// Check if a filename belongs to a library source kind ("movie", "music", "document", or "course").
+pub fn matches_kind(name: &str, kind: &str) -> bool {
+    match kind {
+        "document" => is_document(name),
+        "course" => is_video(name) || is_document(name),
+        "music" => is_audio(name),
+        _ => is_video(name),
+    }
+}
+

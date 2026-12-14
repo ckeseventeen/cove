@@ -59,3 +59,29 @@ export function stepSpeed(current: number, direction: 1 | -1) {
 export function formatSpeed(speed: number) {
   return `${Number(speed.toFixed(2))}×`;
 }
+
+/** Clamp subtitle delay in seconds to [-60, 60] rounded to 0.1s. */
+export function clampSubDelay(seconds: number): number {
+  if (!Number.isFinite(seconds)) return 0;
+  const clamped = Math.min(60, Math.max(-60, seconds));
+  return Math.round(clamped * 10) / 10;
+}
+
+/** Format subtitle delay for display: "0s", "+0.5s", "-1.0s". */
+export function formatSubDelay(seconds: number): string {
+  const clamped = clampSubDelay(seconds);
+  if (Math.abs(clamped) < 0.05) return '0s';
+  return `${clamped > 0 ? '+' : ''}${clamped.toFixed(1)}s`;
+}
+
+/** Clamp subtitle scale factor to [0.5, 2.5] rounded to 0.05. */
+export function clampSubScale(scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) return 1;
+  const clamped = Math.min(2.5, Math.max(0.5, scale));
+  return Math.round(clamped * 100) / 100;
+}
+
+/** Format subtitle scale percentage: "100%", "120%". */
+export function formatSubScale(scale: number): string {
+  return `${Math.round(clampSubScale(scale) * 100)}%`;
+}

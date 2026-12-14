@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::Client;
@@ -15,84 +15,24 @@ use crate::{
     model::{CloudEntry, MediaFile, ScanResult},
 };
 
-const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "flv", "wmv",
-];
-const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape"];
-
 fn is_media(name: &str, kind: &str) -> bool {
-    let Some((_, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    let extension = extension.to_ascii_lowercase();
-    if kind == "document" {
-        crate::media_types::DOCUMENT_EXTENSIONS.contains(&extension.as_str())
-    } else if kind == "course" {
-        // Lessons and their handouts.
-        VIDEO_EXTENSIONS.contains(&extension.as_str()) || crate::media_types::DOCUMENT_EXTENSIONS.contains(&extension.as_str())
-    } else if kind == "music" {
-        AUDIO_EXTENSIONS.contains(&extension.as_str())
-    } else {
-        VIDEO_EXTENSIONS.contains(&extension.as_str())
-    }
+    crate::media_types::matches_kind(name, kind)
 }
 
-fn http() -> Result<Client> {
-    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = Client::builder()
-        .user_agent("Nimbus/0.2")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+fn http() -> Result<&'static Client> {
+    Ok(crate::http_client::http())
 }
 
-fn direct_http() -> Result<Client> {
-    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = Client::builder()
-        .no_proxy()
-        .user_agent("Nimbus/0.2")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+fn direct_http() -> Result<&'static Client> {
+    Ok(crate::http_client::direct_http())
 }
 
-fn transfer_http() -> Result<Client> {
-    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = Client::builder()
-        .user_agent("pan.baidu.com")
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .build()?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+fn transfer_http() -> Result<&'static Client> {
+    Ok(crate::http_client::transfer_http())
 }
 
-fn direct_transfer_http() -> Result<Client> {
-    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = Client::builder()
-        .no_proxy()
-        .user_agent("pan.baidu.com")
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .build()?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+fn direct_transfer_http() -> Result<&'static Client> {
+    Ok(crate::http_client::direct_transfer_http())
 }
 struct TemporaryFile(PathBuf);
 impl Drop for TemporaryFile {
@@ -108,7 +48,7 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct BaiduCredential {
     pub access_token: String,
     pub refresh_token: String,
@@ -236,27 +176,33 @@ fn baidu_failure(errno: i64, message: String) -> NimbusError {
 
 /// Resolves the token used for API calls and returns an updated serialized credential when a
 /// refresh was necessary. Existing raw-token accounts remain supported.
-pub async fn access_token(provider: &str, stored: &str) -> Result<(String, Option<String>)> {
+pub async fn access_token(
+    provider: &str,
+    stored: &str,
+) -> Result<(zeroize::Zeroizing<String>, Option<zeroize::Zeroizing<String>>)> {
     if matches!(provider, "google_drive" | "onedrive") {
         // Signed in through the browser: tokens that refresh. A pasted token is used as it is.
         let Ok(credential) = serde_json::from_str::<crate::oauth::OAuthCredential>(stored) else {
-            return Ok((stored.to_owned(), None));
+            return Ok((zeroize::Zeroizing::new(stored.to_owned()), None));
         };
         let (token, updated) = crate::oauth::access_token(provider, &credential).await?;
-        return Ok((token, updated.map(|credential| serde_json::to_string(&credential)).transpose()?));
+        let updated = updated
+            .map(|credential| serde_json::to_string(&credential).map(zeroize::Zeroizing::new))
+            .transpose()?;
+        return Ok((zeroize::Zeroizing::new(token), updated));
     }
     if provider != "baidu" {
-        return Ok((stored.to_owned(), None));
+        return Ok((zeroize::Zeroizing::new(stored.to_owned()), None));
     }
     let Ok(credential) = serde_json::from_str::<BaiduCredential>(stored) else {
-        return Ok((stored.to_owned(), None));
+        return Ok((zeroize::Zeroizing::new(stored.to_owned()), None));
     };
     if credential.expires_at > unix_now() {
-        return Ok((credential.access_token, None));
+        return Ok((zeroize::Zeroizing::new(credential.access_token.clone()), None));
     }
     let refreshed = refresh_baidu(&credential).await?;
-    let token = refreshed.access_token.clone();
-    Ok((token, Some(serde_json::to_string(&refreshed)?)))
+    let token = zeroize::Zeroizing::new(refreshed.access_token.clone());
+    Ok((token, Some(zeroize::Zeroizing::new(serde_json::to_string(&refreshed)?))))
 }
 
 pub async fn validate(provider: &str, token: &str) -> Result<()> {
@@ -409,7 +355,7 @@ pub async fn baidu_download_url(token: &str, fs_id: u64) -> Result<String> {
 }
 
 async fn list_baidu_directory(
-    http: Client,
+    http: &'static Client,
     token: String,
     directory: String,
     limit: usize,
@@ -441,7 +387,8 @@ async fn list_baidu_directory(
                     .get("https://pan.baidu.com/rest/2.0/xpan/file")
                     .query(&query)
                     .send()
-                    .await?
+                    .await
+                    .map_err(reqwest::Error::without_url)?
             }
         };
         if !response.status().is_success() {
@@ -494,7 +441,7 @@ async fn scan_baidu(
         let mut tasks = tokio::task::JoinSet::new();
         for directory in batch {
             tasks.spawn(list_baidu_directory(
-                http.clone(),
+                http,
                 token.to_owned(),
                 directory,
                 limit.saturating_sub(discovered + directories),
@@ -550,9 +497,9 @@ async fn scan_baidu(
     ))
 }
 
-pub async fn browse(provider: &str, token: &str, path: &str) -> Result<Vec<CloudEntry>> {
+pub async fn browse(provider: &str, account_id: &str, token: &str, path: &str) -> Result<Vec<CloudEntry>> {
     if matches!(provider, "google_drive" | "onedrive") {
-        return browse_official(provider, token, path).await;
+        return browse_official(provider, account_id, token, path).await;
     }
     if provider != "baidu" {
         return Err(NimbusError::Validation("这个网盘的目录浏览尚未接入".into()));
@@ -598,18 +545,38 @@ pub async fn copy_baidu(token: &str, source: &str, destination_directory: &str) 
         "newname": name,
         "ondup": "newcopy"
     })])?;
-    let response: serde_json::Value = http()?
+    let query = [
+        ("method", "filemanager"),
+        ("access_token", token),
+        ("opera", "copy"),
+    ];
+    let form = [("async", "0"), ("filelist", file_list.as_str())];
+    let res = match http()?
         .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&[
-            ("method", "filemanager"),
-            ("access_token", token),
-            ("opera", "copy"),
-        ])
-        .form(&[("async", "0"), ("filelist", file_list.as_str())])
+        .query(&query)
+        .form(&form)
         .send()
-        .await?
-        .json()
-        .await?;
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Baidu copy via default client failed ({}), retrying directly without proxy...", err.without_url());
+            direct_http()?
+                .post("https://pan.baidu.com/rest/2.0/xpan/file")
+                .query(&query)
+                .form(&form)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+        }
+    };
+    if !res.status().is_success() {
+        return Err(NimbusError::Validation(format!(
+            "百度网盘复制失败：HTTP {}",
+            res.status()
+        )));
+    }
+    let response: serde_json::Value = res.json().await?;
     let errno = response
         .get("errno")
         .and_then(|value| value.as_i64())
@@ -638,20 +605,40 @@ pub async fn create_baidu_folder(token: &str, parent: &str, name: &str) -> Resul
     } else {
         format!("/{path}")
     };
-    let response: serde_json::Value = http()?
+    let query = [("method", "create"), ("access_token", token)];
+    let form = [
+        ("path", path.as_str()),
+        ("size", "0"),
+        ("isdir", "1"),
+        ("block_list", "[]"),
+        ("rtype", BAIDU_RENAME_ON_CONFLICT),
+    ];
+    let res = match http()?
         .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&[("method", "create"), ("access_token", token)])
-        .form(&[
-            ("path", path.as_str()),
-            ("size", "0"),
-            ("isdir", "1"),
-            ("block_list", "[]"),
-            ("rtype", BAIDU_RENAME_ON_CONFLICT),
-        ])
+        .query(&query)
+        .form(&form)
         .send()
-        .await?
-        .json()
-        .await?;
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Baidu create folder via default client failed ({}), retrying directly without proxy...", err.without_url());
+            direct_http()?
+                .post("https://pan.baidu.com/rest/2.0/xpan/file")
+                .query(&query)
+                .form(&form)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+        }
+    };
+    if !res.status().is_success() {
+        return Err(NimbusError::Validation(format!(
+            "百度网盘新建文件夹失败：HTTP {}",
+            res.status()
+        )));
+    }
+    let response: serde_json::Value = res.json().await?;
     let errno = response
         .get("errno")
         .and_then(|value| value.as_i64())
@@ -718,21 +705,41 @@ async fn upload_baidu_file_as(token: &str, local_path: &Path, remote_path: &str,
     let size = tokio::fs::metadata(local_path).await?.len().to_string();
     let hashes = baidu_block_hashes(local_path).await?;
     let block_list = serde_json::to_string(&hashes)?;
-    let precreate: serde_json::Value = http()?
+    let precreate_query = [("method", "precreate"), ("access_token", token)];
+    let precreate_form = [
+        ("path", remote_path),
+        ("size", size.as_str()),
+        ("isdir", "0"),
+        ("autoinit", "1"),
+        ("block_list", block_list.as_str()),
+        ("rtype", rtype),
+    ];
+    let precreate_res = match http()?
         .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&[("method", "precreate"), ("access_token", token)])
-        .form(&[
-            ("path", remote_path),
-            ("size", size.as_str()),
-            ("isdir", "0"),
-            ("autoinit", "1"),
-            ("block_list", block_list.as_str()),
-            ("rtype", rtype),
-        ])
+        .query(&precreate_query)
+        .form(&precreate_form)
         .send()
-        .await?
-        .json()
-        .await?;
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Baidu precreate via default client failed ({}), retrying directly without proxy...", err.without_url());
+            direct_http()?
+                .post("https://pan.baidu.com/rest/2.0/xpan/file")
+                .query(&precreate_query)
+                .form(&precreate_form)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+        }
+    };
+    if !precreate_res.status().is_success() {
+        return Err(NimbusError::Validation(format!(
+            "百度网盘预创建失败：HTTP {}",
+            precreate_res.status()
+        )));
+    }
+    let precreate: serde_json::Value = precreate_res.json().await?;
     let errno = precreate
         .get("errno")
         .and_then(|value| value.as_i64())
@@ -763,47 +770,92 @@ async fn upload_baidu_file_as(token: &str, local_path: &Path, remote_path: &str,
         if count == 0 {
             break;
         }
-        let form = reqwest::multipart::Form::new().part(
-            "file",
-            reqwest::multipart::Part::bytes(buffer[..count].to_vec())
-                .file_name(file_name.to_owned()),
-        );
-        let response = http()?
+        let make_form = || {
+            reqwest::multipart::Form::new().part(
+                "file",
+                reqwest::multipart::Part::bytes(buffer[..count].to_vec())
+                    .file_name(file_name.to_owned()),
+            )
+        };
+        let upload_query = [
+            ("method", "upload".to_owned()),
+            ("type", "tmpfile".to_owned()),
+            ("access_token", token.to_owned()),
+            ("path", remote_path.to_owned()),
+            ("uploadid", upload_id.to_owned()),
+            ("partseq", part.to_string()),
+        ];
+        let response = match transfer_http()?
             .post("https://d.pcs.baidu.com/rest/2.0/pcs/superfile2")
-            .query(&[
-                ("method", "upload".to_owned()),
-                ("type", "tmpfile".to_owned()),
-                ("access_token", token.to_owned()),
-                ("path", remote_path.to_owned()),
-                ("uploadid", upload_id.to_owned()),
-                ("partseq", part.to_string()),
-            ])
-            .multipart(form)
+            .query(&upload_query)
+            .multipart(make_form())
             .send()
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("Baidu superfile2 via default client failed ({}), retrying directly without proxy...", err.without_url());
+                direct_transfer_http()?
+                    .post("https://d.pcs.baidu.com/rest/2.0/pcs/superfile2")
+                    .query(&upload_query)
+                    .multipart(make_form())
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)?
+            }
+        };
         if !response.status().is_success() {
             return Err(NimbusError::Validation(format!(
                 "百度网盘分片上传失败：HTTP {}",
                 response.status()
             )));
         }
+        let body: serde_json::Value = response.json().await?;
+        if let Some(errno) = body
+            .get("errno")
+            .or_else(|| body.get("error_code"))
+            .and_then(|value| value.as_i64())
+            .filter(|&code| code != 0)
+        {
+            return Err(baidu_failure(errno, format!("百度网盘分片上传失败（{errno}）")));
+        }
         part += 1;
     }
-    let created: serde_json::Value = http()?
+    let create_query = [("method", "create"), ("access_token", token)];
+    let create_form = [
+        ("path", remote_path),
+        ("size", size.as_str()),
+        ("isdir", "0"),
+        ("uploadid", upload_id),
+        ("block_list", block_list.as_str()),
+        ("rtype", rtype),
+    ];
+    let created_res = match http()?
         .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&[("method", "create"), ("access_token", token)])
-        .form(&[
-            ("path", remote_path),
-            ("size", size.as_str()),
-            ("isdir", "0"),
-            ("uploadid", upload_id),
-            ("block_list", block_list.as_str()),
-            ("rtype", rtype),
-        ])
+        .query(&create_query)
+        .form(&create_form)
         .send()
-        .await?
-        .json()
-        .await?;
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Baidu create upload via default client failed ({}), retrying directly without proxy...", err.without_url());
+            direct_http()?
+                .post("https://pan.baidu.com/rest/2.0/xpan/file")
+                .query(&create_query)
+                .form(&create_form)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+        }
+    };
+    if !created_res.status().is_success() {
+        return Err(NimbusError::Validation(format!(
+            "百度网盘合并上传失败：HTTP {}",
+            created_res.status()
+        )));
+    }
+    let created: serde_json::Value = created_res.json().await?;
     let errno = created
         .get("errno")
         .and_then(|value| value.as_i64())
@@ -896,8 +948,11 @@ async fn download_baidu_file(token: &str, fs_id: u64, target: &Path) -> Result<(
     output.flush().await?;
     drop(output);
     if let Err(error) = tokio::fs::hard_link(&temporary, target).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(error.into());
+        if error.kind() == std::io::ErrorKind::AlreadyExists || tokio::fs::try_exists(target).await? {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error.into());
+        }
+        tokio::fs::rename(&temporary, target).await?;
     }
     Ok(())
 }
@@ -905,11 +960,28 @@ async fn download_baidu_file(token: &str, fs_id: u64, target: &Path) -> Result<(
 /// The contents of a small Baidu file (a sync file), read into memory.
 pub async fn read_baidu_file(token: &str, fs_id: u64) -> Result<Vec<u8>> {
     let url = signed_dlink(&baidu_download_url(token, fs_id).await?, token)?;
-    let response = transfer_http()?.get(url).send().await.map_err(reqwest::Error::without_url)?;
+    let response = match transfer_http()?.get(url.clone()).send().await {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Baidu read via default client failed ({}), retrying directly without proxy...", err.without_url());
+            direct_transfer_http()?
+                .get(url)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+        }
+    };
     if !response.status().is_success() {
-        return Err(NimbusError::Validation(format!("百度网盘下载失败：HTTP {}", response.status())));
+        return Err(NimbusError::Validation(format!(
+            "百度网盘下载失败：HTTP {}",
+            response.status()
+        )));
     }
-    Ok(response.bytes().await.map_err(reqwest::Error::without_url)?.to_vec())
+    Ok(response
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .to_vec())
 }
 
 /// Who a cloud account belongs to, the same on every computer: the Baidu user, the Google Drive
@@ -917,38 +989,77 @@ pub async fn read_baidu_file(token: &str, fs_id: u64) -> Result<Vec<u8>> {
 pub async fn account_identity(provider: &str, token: &str) -> Result<String> {
     let value: serde_json::Value = match provider {
         "baidu" => {
-            http()?
+            let query = [("method", "uinfo"), ("access_token", token)];
+            let res = match http()?
                 .get("https://pan.baidu.com/rest/2.0/xpan/nas")
-                .query(&[("method", "uinfo"), ("access_token", token)])
+                .query(&query)
                 .send()
-                .await?
-                .json()
-                .await?
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("Baidu account identity via default client failed ({}), retrying directly without proxy...", err.without_url());
+                    direct_http()?
+                        .get("https://pan.baidu.com/rest/2.0/xpan/nas")
+                        .query(&query)
+                        .send()
+                        .await
+                        .map_err(reqwest::Error::without_url)?
+                }
+            };
+            if !res.status().is_success() {
+                return Err(NimbusError::Validation(format!(
+                    "读取百度网盘账号信息失败：HTTP {}",
+                    res.status()
+                )));
+            }
+            let body: serde_json::Value = res.json().await?;
+            let errno = body.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+            if errno != 0 {
+                return Err(baidu_failure(errno, format!("读取百度网盘账号信息失败（{errno}）")));
+            }
+            body
         }
         "google_drive" => {
-            http()?
-                .get("https://www.googleapis.com/drive/v3/about?fields=user(permissionId)")
-                .bearer_auth(token)
-                .send()
-                .await?
-                .json()
-                .await?
+            official_response(
+                provider,
+                http()?
+                    .get("https://www.googleapis.com/drive/v3/about?fields=user(permissionId)")
+                    .bearer_auth(token)
+                    .send()
+                    .await?,
+            )?
+            .json()
+            .await?
         }
         "onedrive" => {
-            http()?
-                .get("https://graph.microsoft.com/v1.0/me/drive?$select=id")
-                .bearer_auth(token)
-                .send()
-                .await?
-                .json()
-                .await?
+            official_response(
+                provider,
+                http()?
+                    .get("https://graph.microsoft.com/v1.0/me/drive?$select=id")
+                    .bearer_auth(token)
+                    .send()
+                    .await?,
+            )?
+            .json()
+            .await?
         }
         _ => return Err(NimbusError::Validation("未知的网盘类型".into())),
     };
     let id = match provider {
-        "baidu" => value.get("uk").map(|uk| uk.to_string()),
-        "google_drive" => value.pointer("/user/permissionId").and_then(|id| id.as_str()).map(str::to_owned),
-        _ => value.get("id").and_then(|id| id.as_str()).map(str::to_owned),
+        "baidu" => value.get("uk").and_then(|uk| {
+            uk.as_u64()
+                .map(|id| id.to_string())
+                .or_else(|| uk.as_str().map(str::to_owned))
+        }),
+        "google_drive" => value
+            .pointer("/user/permissionId")
+            .and_then(|id| id.as_str())
+            .map(str::to_owned),
+        _ => value
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::to_owned),
     };
     id.filter(|id| !id.is_empty() && id != "null")
         .map(|id| format!("{provider}:{id}"))
@@ -973,7 +1084,7 @@ pub async fn download_baidu_entry(
     let mut queue = VecDeque::from([source_path.to_owned()]);
     while let Some(directory) = queue.pop_front() {
         let entries =
-            list_baidu_directory(client.clone(), token.to_owned(), directory, usize::MAX).await?;
+            list_baidu_directory(client, token.to_owned(), directory, usize::MAX).await?;
         for entry in entries {
             let relative = entry
                 .path
@@ -1064,21 +1175,17 @@ fn folder_ids() -> &'static parking_lot::Mutex<FolderIds> {
     static IDS: std::sync::OnceLock<parking_lot::Mutex<FolderIds>> = std::sync::OnceLock::new();
     IDS.get_or_init(Default::default)
 }
-/// One drive is told from another by a digest of its token.
-fn folder_key(provider: &str, token: &str, path: &str) -> String {
-    format!(
-        "{provider}:{:x}:{}",
-        md5::compute(token),
-        path.trim_end_matches('/')
-    )
+/// One drive is told from another by its account identifier.
+fn folder_key(provider: &str, account_id: &str, path: &str) -> String {
+    format!("{provider}:{account_id}:{}", path.trim_end_matches('/'))
 }
-fn remember_folder(provider: &str, token: &str, path: &str, id: &str, named: &str) {
+fn remember_folder(provider: &str, account_id: &str, path: &str, id: &str, named: &str) {
     let mut ids = folder_ids().lock();
     if ids.len() >= 20_000 {
         ids.clear();
     }
     ids.insert(
-        folder_key(provider, token, path),
+        folder_key(provider, account_id, path),
         (id.to_owned(), named.to_owned()),
     );
 }
@@ -1090,7 +1197,7 @@ fn official_child_path(parent: &str, name: &str) -> String {
         name.replace('/', "／")
     )
 }
-fn is_item_id(id: &str) -> bool {
+pub(crate) fn is_item_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
@@ -1210,6 +1317,7 @@ async fn official_folder_name(
 /// versions keep working, and what is listed or scanned below them gets name paths too.
 async fn official_folder(
     provider: &str,
+    account_id: &str,
     client: &Client,
     token: &str,
     path: &str,
@@ -1220,7 +1328,7 @@ async fn official_folder(
     {
         let ids = folder_ids().lock();
         for end in (1..=segments.len()).rev() {
-            if let Some(found) = ids.get(&folder_key(provider, token, &prefix(end))) {
+            if let Some(found) = ids.get(&folder_key(provider, account_id, &prefix(end))) {
                 (folder, start) = (found.clone(), end);
                 break;
             }
@@ -1243,8 +1351,8 @@ async fn official_folder(
             None => return Err(missing()),
         };
         folder = (id, official_child_path(&folder.1, &name));
-        remember_folder(provider, token, &prefix(end), &folder.0, &folder.1);
-        remember_folder(provider, token, &folder.1, &folder.0, &folder.1);
+        remember_folder(provider, account_id, &prefix(end), &folder.0, &folder.1);
+        remember_folder(provider, account_id, &folder.1, &folder.0, &folder.1);
     }
     Ok(folder)
 }
@@ -1255,14 +1363,15 @@ fn official_response(provider: &str, response: reqwest::Response) -> Result<reqw
     }
     Ok(response.error_for_status()?)
 }
-async fn browse_official(provider: &str, token: &str, path: &str) -> Result<Vec<CloudEntry>> {
+async fn browse_official(provider: &str, account_id: &str, token: &str, path: &str) -> Result<Vec<CloudEntry>> {
     let client = http()?;
-    let (id, named) = official_folder(provider, &client, token, path).await?;
-    list_official(provider, &client, token, &named, &id).await
+    let (id, named) = official_folder(provider, account_id, client, token, path).await?;
+    list_official(provider, account_id, client, token, &named, &id).await
 }
 /// The children of the folder `id`, found at the name path `path`.
 async fn list_official(
     provider: &str,
+    account_id: &str,
     client: &Client,
     token: &str,
     path: &str,
@@ -1335,7 +1444,7 @@ async fn list_official(
         }
     }
     for entry in entries.iter().filter(|entry| entry.is_dir) {
-        remember_folder(provider, token, &entry.path, &entry.id, &entry.path);
+        remember_folder(provider, account_id, &entry.path, &entry.id, &entry.path);
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
     Ok(entries)
@@ -1350,7 +1459,7 @@ async fn scan_official(
     limit: usize,
 ) -> Result<(Vec<MediaFile>, ScanResult)> {
     let client = http()?;
-    let (root_id, root_path) = official_folder(provider, &client, token, root).await?;
+    let (root_id, root_path) = official_folder(provider, account, client, token, root).await?;
     let mut queue = VecDeque::from([(root_path, root_id)]);
     let mut seen = HashSet::new();
     let mut result = ScanResult {
@@ -1366,7 +1475,7 @@ async fn scan_official(
             continue;
         }
         result.visited_directories += 1;
-        for entry in list_official(provider, &client, token, &path, &id).await? {
+        for entry in list_official(provider, account, client, token, &path, &id).await? {
             if result.discovered_files + result.visited_directories >= limit {
                 result.truncated = true;
                 break;
@@ -1488,6 +1597,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires live network access to openapi.baidu.com"]
     async fn test_direct_http_connectivity() {
         let client = direct_http().expect("direct_http should build");
         let res = client
@@ -1509,6 +1619,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires live network access to openapi.baidu.com"]
     async fn test_default_http_with_socks_proxy() {
         let client = http().expect("http client should build");
         let res = client

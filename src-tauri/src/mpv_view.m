@@ -3,6 +3,7 @@
 #import <OpenGL/gl.h>
 #import <mpv/client.h>
 #import <mpv/render_gl.h>
+#include <stdatomic.h>
 
 @interface NimbusMpvOpenGLView : NSOpenGLView
 @property(nonatomic, assign) mpv_render_context *mpvGL;
@@ -183,21 +184,36 @@ void nimbus_mpv_view_clear(void *view_pointer) {
     else dispatch_async(dispatch_get_main_queue(), clear);
 }
 
+void nimbus_mpv_view_destroy(void *view_pointer) {
+    if (!view_pointer) return;
+    void (^destroy)(void) = ^{
+        NimbusMpvOpenGLView *view = (__bridge NimbusMpvOpenGLView *)view_pointer;
+        if (view.mpvGL) {
+            mpv_render_context_set_update_callback(view.mpvGL, NULL, NULL);
+            [view.openGLContext makeCurrentContext];
+            mpv_render_context_free(view.mpvGL);
+            view.mpvGL = NULL;
+        }
+    };
+    if (NSThread.isMainThread) destroy();
+    else dispatch_sync(dispatch_get_main_queue(), destroy);
+}
+
 // Floating mini-player: the video window shrinks into a corner of its screen and stays above other
 // apps on every Space, keeping the video's shape; leaving puts the window back where it was.
-static BOOL nimbusFloating = NO;
+static atomic_bool nimbusFloating = false;
 static NSRect nimbusSavedFrame;
 static NSSize nimbusSavedMinSize;
 static NSWindowLevel nimbusSavedLevel;
 static NSWindowCollectionBehavior nimbusSavedBehavior;
 
-int nimbus_window_is_floating(void) { return nimbusFloating; }
+int nimbus_window_is_floating(void) { return atomic_load(&nimbusFloating) ? 1 : 0; }
 
 /// Returns 0 when done, 1 when the window is full screen (leave full screen first).
 int nimbus_window_set_floating(void *window_pointer, void *child_pointer, bool floating, double aspect) {
     NSWindow *window = (__bridge NSWindow *)window_pointer;
     NSWindow *child = child_pointer ? (__bridge NSWindow *)child_pointer : nil;
-    if (floating == nimbusFloating) return 0;
+    if (floating == atomic_load(&nimbusFloating)) return 0;
     if (floating) {
         if (window.styleMask & NSWindowStyleMaskFullScreen) return 1;
         nimbusSavedFrame = window.frame;
@@ -225,6 +241,6 @@ int nimbus_window_set_floating(void *window_pointer, void *child_pointer, bool f
         if (child) child.level = nimbusSavedLevel;
         [window setFrame:nimbusSavedFrame display:YES animate:YES];
     }
-    nimbusFloating = floating;
+    atomic_store(&nimbusFloating, floating);
     return 0;
 }

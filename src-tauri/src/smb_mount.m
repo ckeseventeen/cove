@@ -9,9 +9,11 @@
 
 /// 1 when an SMB share is mounted exactly at `path`.
 int nimbus_smb_mounted_at(const char *path) {
+    char resolved[PATH_MAX];
+    const char *check = realpath(path, resolved) ?: path;
     struct statfs info;
-    if (statfs(path, &info) != 0) return 0;
-    return strcmp(info.f_fstypename, "smbfs") == 0 && strcmp(info.f_mntonname, path) == 0;
+    if (statfs(check, &info) != 0) return 0;
+    return strcmp(info.f_fstypename, "smbfs") == 0 && strcmp(info.f_mntonname, check) == 0;
 }
 
 /// Mount `url` (smb://host/share) at `mountpath`, never showing a dialog. An empty user signs in as
@@ -50,19 +52,34 @@ int nimbus_smb_unmount(const char *path) {
 int nimbus_smb_find_mount(const char *host, const char *share, char *out, size_t length) {
     @autoreleasepool {
         NSString *wantedHost = [NSString stringWithUTF8String:host];
+        if ([wantedHost hasPrefix:@"["] && [wantedHost hasSuffix:@"]"] && wantedHost.length >= 2) {
+            wantedHost = [wantedHost substringWithRange:NSMakeRange(1, wantedHost.length - 2)];
+        }
         NSString *wantedShare = [NSString stringWithUTF8String:share];
         struct statfs *mounts = NULL;
         int count = getmntinfo(&mounts, MNT_NOWAIT);
         for (int index = 0; index < count; index++) {
             if (strcmp(mounts[index].f_fstypename, "smbfs") != 0) continue;
-            // "//user@host/share" or "//host:port/share", the share percent-encoded.
+            // "//user@host/share", "//host:port/share", or "//[fe80::1]/share", the share percent-encoded.
             NSString *from = [NSString stringWithUTF8String:mounts[index].f_mntfromname];
             if ([from hasPrefix:@"//"]) from = [from substringFromIndex:2];
             NSRange at = [from rangeOfString:@"@" options:NSBackwardsSearch];
             if (at.location != NSNotFound) from = [from substringFromIndex:at.location + 1];
             NSRange slash = [from rangeOfString:@"/"];
             if (slash.location == NSNotFound) continue;
-            NSString *mountedHost = [[from substringToIndex:slash.location] componentsSeparatedByString:@":"].firstObject;
+            NSString *authority = [from substringToIndex:slash.location];
+            NSString *mountedHost = authority;
+            if ([authority hasPrefix:@"["]) {
+                NSRange close = [authority rangeOfString:@"]"];
+                if (close.location != NSNotFound) {
+                    mountedHost = [authority substringWithRange:NSMakeRange(1, close.location - 1)];
+                }
+            } else {
+                NSRange colon = [authority rangeOfString:@":"];
+                if (colon.location != NSNotFound) {
+                    mountedHost = [authority substringToIndex:colon.location];
+                }
+            }
             NSString *mountedShare = [from substringFromIndex:slash.location + 1];
             mountedShare = [mountedShare stringByRemovingPercentEncoding] ?: mountedShare;
             if ([mountedHost caseInsensitiveCompare:wantedHost] == NSOrderedSame &&

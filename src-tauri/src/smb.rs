@@ -18,9 +18,12 @@ use crate::{
 pub use mount::{connect, ensure_mounted, forget};
 
 /// Where Cove mounts shares itself on macOS: one folder per account under the app's data folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static MOUNTS: OnceLock<PathBuf> = OnceLock::new();
 /// One mount attempt at a time, so a burst of opens does not mount a share twice.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 static MOUNTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub fn init(data_dir: &Path) {
@@ -55,6 +58,7 @@ pub fn normalize_url(input: &str) -> Result<String> {
 }
 
 /// The host and the (decoded) share name of a normalized address.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn host_and_share(endpoint: &str) -> Option<(String, String)> {
     let url = url::Url::parse(endpoint).ok()?;
     let share = url.path_segments()?.next()?;
@@ -145,6 +149,12 @@ mod mount {
             let path = c_string(&root.to_string_lossy())?;
             unsafe { nimbus_smb_unmount(path.as_ptr()) };
         }
+        if let Some(existing) = existing_mount(endpoint) {
+            let check = tokio::task::spawn_blocking(move || std::fs::read_dir(&existing).map(|_| ()));
+            if matches!(tokio::time::timeout(MOUNT_TIMEOUT, check).await, Ok(Ok(Ok(())))) {
+                return Ok(());
+            }
+        }
         mount(endpoint, &root, user, password).await
     }
 
@@ -163,7 +173,7 @@ mod mount {
         if let Some(existing) = existing_mount(&stored.account.endpoint) {
             return Ok(existing);
         }
-        mount(&stored.account.endpoint, &root, stored.account.username.as_deref().unwrap_or_default(), &password).await?;
+        mount(&stored.account.endpoint, &root, stored.account.username.as_deref().unwrap_or_default(), password.as_str()).await?;
         Ok(root)
     }
 
@@ -230,6 +240,9 @@ mod mount {
     }
 
     async fn sign_in(root: &Path, user: &str, password: &str) -> Result<()> {
+        if user.contains('\0') || password.contains('\0') {
+            return Err(invalid("用户名或密码包含无效字符"));
+        }
         let remote = wide(&root.to_string_lossy());
         let user = (!user.is_empty()).then(|| wide(user));
         let secret = zeroize::Zeroizing::new(password.encode_utf16().chain(once(0)).collect::<Vec<u16>>());
@@ -277,13 +290,23 @@ mod mount {
     /// The share's network path, signing in first when needed.
     pub async fn ensure_mounted(state: &AppState, account_id: &str) -> Result<PathBuf> {
         if let Some(root) = CONNECTED.lock().as_ref().and_then(|connected| connected.get(account_id).cloned()) {
-            return Ok(root);
+            if reachable(&root).await {
+                return Ok(root);
+            }
         }
         let _guard = MOUNTING.lock().await;
+        if let Some(root) = CONNECTED.lock().as_ref().and_then(|connected| connected.get(account_id).cloned()) {
+            if reachable(&root).await {
+                return Ok(root);
+            }
+        }
         let (stored, password) = account_token(account_id, state).await?;
         let root = unc(&stored.account.endpoint)?;
         if !reachable(&root).await {
-            sign_in(&root, stored.account.username.as_deref().unwrap_or_default(), &password).await?;
+            sign_in(&root, stored.account.username.as_deref().unwrap_or_default(), password.as_str()).await?;
+            if !reachable(&root).await {
+                return Err(invalid("已连接服务器，但无法读取这个共享"));
+            }
         }
         CONNECTED.lock().get_or_insert_with(HashMap::new).insert(account_id.to_owned(), root.clone());
         Ok(root)
@@ -295,6 +318,21 @@ mod mount {
             sign_out(&root);
         }
     }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+mod mount {
+    use super::*;
+
+    pub async fn connect(_account_id: &str, _endpoint: &str, _user: &str, _password: &str) -> Result<()> {
+        Err(invalid("当前平台暂不支持 SMB 挂载"))
+    }
+
+    pub async fn ensure_mounted(_state: &AppState, _account_id: &str) -> Result<PathBuf> {
+        Err(invalid("当前平台暂不支持 SMB 挂载"))
+    }
+
+    pub fn forget(_account_id: &str) {}
 }
 
 /// "/Movies/a.mkv" inside the share → the file in the mounted folder. Nothing outside the share.

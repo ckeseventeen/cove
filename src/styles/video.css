@@ -386,3 +386,135 @@ html.video-window {
   pointer-events: none;
   animation: fade-in 120ms var(--ease);
 }
+
+/* Subtitle popover ("CC / 字幕") */
+.subtitle-panel {
+  width: min(320px, calc(100vw - 48px));
+  gap: 8px;
+}
+.subtitle-ai-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: rgba(255, 255, 255, 0.09);
+}
+.subtitle-ai-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-subhead);
+  color: rgba(255, 255, 255, 0.9);
+}
+.subtitle-ai-row span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.subtitle-ai-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+.subtitle-ai-bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 180ms var(--ease);
+}
+.subtitle-ai-error {
+  padding: 6px 10px;
+  border-radius: var(--radius-s);
+  background: rgba(255, 69, 58, 0.18);
+  color: #ffb4ae;
+  font-size: var(--text-footnote);
+  line-height: 1.4;
+}
+.subtitle-tracks {
+  max-height: 150px;
+}
+.subtitle-adjust {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.14);
+}
+.subtitle-adjust-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-subhead);
+  color: rgba(255, 255, 255, 0.78);
+}
+.subtitle-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.subtitle-stepper button {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.11);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: var(--text-footnote);
+  font-variant-numeric: tabular-nums;
+}
+.subtitle-stepper button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.22);
+}
+.subtitle-stepper button:disabled {
+  opacity: 0.5;
+}
+.subtitle-stepper .subtitle-value {
+  min-width: 52px;
+  text-align: center;
+  background: rgba(255, 255, 255, 0.06);
+}
+.subtitle-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.14);
+}
+.subtitle-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-s);
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: var(--text-subhead);
+  font-weight: 500;
+}
+.subtitle-actions button:first-child {
+  flex: 1;
+}
+.subtitle-actions button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+}
+.subtitle-actions button.danger {
+  color: #ffb4ae;
+}
+.hud-chip-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-size: var(--text-footnote);
+}
+.hud-chip-btn:hover {
+  background: rgba(255, 255, 255, 0.28);
+}

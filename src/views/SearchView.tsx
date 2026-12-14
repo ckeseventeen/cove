@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ChevronRight, Clapperboard, FileText, Film, LoaderCircle, Music, Search } from "lucide-react";
+import { ChevronRight, Film, LoaderCircle, Search } from "lucide-react";
 import type { Route } from "../app/navigation";
 import { routeForSource, SOURCE_KINDS } from "../app/sourceKinds";
 import type { Library } from "../app/useLibrary";

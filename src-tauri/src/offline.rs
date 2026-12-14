@@ -101,11 +101,20 @@ pub fn cancel(app: &AppHandle, file_ids: &[String]) {
     for id in file_ids {
         QUEUE.lock().retain(|queued| queued != id);
         CANCELLED.lock().insert(id.clone());
-        if ACTIVE.lock().remove(id).is_some() {
+        let (was_active, downloading) = {
+            let mut active = ACTIVE.lock();
+            let downloading = active.get(id).is_some_and(|progress| progress.state == "downloading");
+            let removed = active.remove(id).is_some();
+            (removed, downloading)
+        };
+        if was_active {
             emit(app, &Progress { file_id: id.clone(), state: "cancelled".into(), received: 0, total: 0, message: None });
         }
-        if let Ok(path) = partial_path(id) {
-            let _ = std::fs::remove_file(path);
+        // An active download cleans its .part file once fetch drops its file handle.
+        if !downloading {
+            if let Ok(path) = partial_path(id) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -117,6 +126,30 @@ pub fn remove(app: &AppHandle, files: &[MediaFile]) {
             let _ = std::fs::remove_file(path);
         }
         emit(app, &Progress { file_id: file.id.clone(), state: "cancelled".into(), received: 0, total: 0, message: None });
+    }
+}
+
+/// Remove downloaded copies and partial files whose library item or source memberships no longer exist.
+pub fn prune_orphans(store: &crate::store::Store) {
+    let Ok(dir) = directory() else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let id = if let Some(rest) = name.strip_prefix('.').and_then(|value| value.strip_suffix(".part")) {
+            rest
+        } else if !name.starts_with('.') {
+            let Some((id, _)) = name.split_once('.') else { continue };
+            id
+        } else {
+            continue;
+        };
+        if QUEUE.lock().contains(&id.to_owned()) || ACTIVE.lock().contains_key(id) {
+            continue;
+        }
+        let keep = store.get_media_file(id).is_ok() && store.has_source_file(id).unwrap_or(false);
+        if !keep {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -143,6 +176,8 @@ pub fn list(state: &AppState) -> Vec<Progress> {
 
 /// The download worker: one file at a time, for as long as the app runs.
 pub fn start(app: AppHandle) {
+    let state = app.state::<AppState>();
+    prune_orphans(&state.store);
     tauri::async_runtime::spawn(async move {
         loop {
             let next = QUEUE.lock().pop_front();
@@ -174,14 +209,35 @@ async fn download(app: &AppHandle, file_id: &str) -> Result<u64> {
     tokio::fs::create_dir_all(target.parent().unwrap_or(Path::new("/"))).await?;
     let (url, token) = state.proxy.create_download_url(file_id.to_owned()).await;
     let report = |progress: Progress| {
+        if CANCELLED.lock().contains(&progress.file_id) {
+            return;
+        }
         ACTIVE.lock().insert(progress.file_id.clone(), progress.clone());
         emit(app, &progress);
     };
     let result = fetch(&file, &url, &partial, report).await;
     state.proxy.release(&token).await;
-    let size = result?;
+    let size = match result {
+        Ok(size) => size,
+        Err(error) => {
+            if CANCELLED.lock().contains(file_id) {
+                let _ = tokio::fs::remove_file(&partial).await;
+            }
+            return Err(error);
+        }
+    };
+    if CANCELLED.lock().contains(file_id) {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(NimbusError::Validation("已取消".into()));
+    }
     tokio::fs::rename(&partial, &target).await?;
     Ok(size)
+}
+
+fn parse_content_range_total(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    let value = header?.to_str().ok()?;
+    let (_, total) = value.rsplit_once('/')?;
+    total.trim().parse::<u64>().ok()
 }
 
 /// Fetch into `partial`, continuing from what it holds; a dropped connection resumes a few times.
@@ -189,32 +245,59 @@ async fn fetch(file: &MediaFile, url: &str, partial: &Path, report: impl Fn(Prog
     let client = crate::http_client::direct_transfer_http();
     let mut last_error = None;
     for attempt in 0..ATTEMPTS {
+        if CANCELLED.lock().contains(&file.id) {
+            return Err(NimbusError::Validation("已取消".into()));
+        }
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(2 * attempt as u64)).await;
+            if CANCELLED.lock().contains(&file.id) {
+                return Err(NimbusError::Validation("已取消".into()));
+            }
         }
         let mut received = tokio::fs::metadata(partial).await.map(|metadata| metadata.len()).unwrap_or(0);
-        let mut request = client.get(url);
-        if received > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={received}-"));
-        }
-        let mut response = match request.send().await.and_then(|response| response.error_for_status()) {
+        let request = client
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={received}-"));
+        let raw_response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
                 last_error = Some(NimbusError::from(error));
                 continue;
             }
         };
+        if received > 0 && raw_response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            let _ = tokio::fs::remove_file(partial).await;
+            last_error = Some(NimbusError::Validation("下载续传范围失效，正在重试".into()));
+            continue;
+        }
+        let mut response = match raw_response.error_for_status() {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(NimbusError::from(error));
+                continue;
+            }
+        };
+        if CANCELLED.lock().contains(&file.id) {
+            return Err(NimbusError::Validation("已取消".into()));
+        }
         // A server that ignores the range sends the whole file again.
         let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
         if !resumed {
             received = 0;
         }
-        let total = response.content_length().map_or(file.size, |length| length + received).max(file.size);
+        let append = resumed && received > 0;
+        let total = parse_content_range_total(response.headers().get(reqwest::header::CONTENT_RANGE))
+            .or_else(|| {
+                response
+                    .content_length()
+                    .map(|length| if append { length + received } else { length })
+            })
+            .unwrap_or(file.size);
         let mut output = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
-            .append(resumed)
-            .truncate(!resumed)
+            .append(append)
+            .truncate(!append)
             .open(partial)
             .await?;
         let mut reported = Instant::now();
@@ -234,6 +317,7 @@ async fn fetch(file: &MediaFile, url: &str, partial: &Path, report: impl Fn(Prog
             Ok(())
         }
         .await;
+        drop(output);
         match outcome {
             Ok(()) if total == 0 || received >= total => return Ok(received),
             Ok(()) => last_error = Some(NimbusError::Validation("下载提前结束".into())),
@@ -317,5 +401,35 @@ mod tests {
         assert_eq!(extension_of("剧.S01E01.MKV"), "mkv");
         assert_eq!(extension_of("no-extension"), "video");
         assert_eq!(extension_of("weird.ex/t"), "video");
+    }
+
+    #[tokio::test]
+    async fn uses_content_range_when_library_size_is_zero_or_stale() {
+        use axum::{http::{header, HeaderMap, StatusCode}, routing::get, Router};
+        static BODY: &[u8] = b"0123456789abcdef";
+        let router = Router::new().route(
+            "/file",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers.get("range").and_then(|v| v.to_str().ok()), Some("bytes=0-"));
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(header::CONTENT_RANGE, format!("bytes 0-{}/{}", BODY.len() - 1, BODY.len()))],
+                    BODY.to_vec(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let directory = std::env::temp_dir().join(format!("cove-offline-range-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        // Both unknown (0) and shrunken (file.size > actual) complete with actual server size.
+        for size in [0, 999_999] {
+            let part = directory.join(format!(".{size}.part"));
+            let downloaded = fetch(&file(&format!("f{size}"), size), &url, &part, |_| ()).await.unwrap();
+            assert_eq!(downloaded, BODY.len() as u64);
+        }
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

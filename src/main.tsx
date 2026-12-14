@@ -4,6 +4,7 @@ import { MainWindow } from "./app/MainWindow";
 import { installWindowBehaviour } from "./lib/native";
 import { demoEnabled, installUiZoom, openNativePlayer } from "./lib/nimbus";
 import { VideoOverlay } from "./player/VideoOverlay";
+import { ErrorBoundary } from "./ui/ErrorBoundary";
 import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/controls.css";
@@ -35,10 +36,16 @@ if (readerWindow) {
   void import("./reader/Reader").then(({ Reader }) =>
     root.render(
       <React.StrictMode>
-        <Reader />
+        <ErrorBoundary>
+          <Reader />
+        </ErrorBoundary>
       </React.StrictMode>,
     ),
   );
 } else {
-  root.render(<React.StrictMode>{videoWindow ? <VideoOverlay /> : <MainWindow />}</React.StrictMode>);
+  root.render(
+    <React.StrictMode>
+      <ErrorBoundary>{videoWindow ? <VideoOverlay /> : <MainWindow />}</ErrorBoundary>
+    </React.StrictMode>,
+  );
 }

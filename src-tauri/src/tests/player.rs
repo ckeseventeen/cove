@@ -113,3 +113,69 @@ fn found_chinese_subtitles_replace_only_a_foreign_or_missing_track() {
     assert!(!should_switch_to(&tracks(json!({"id": 2, "type": "sub", "selected": true, "title": "AI 字幕"})), "chi"));
     assert!(!should_switch_to(&tracks(json!({"id": 2, "type": "sub", "selected": true, "lang": "eng"})), "eng"));
 }
+
+#[test]
+fn failed_media_returns_immediately_on_idle_active() {
+    let path = std::env::temp_dir().join(format!("nimbus-ipc-fail-{}.sock", uuid::Uuid::new_v4()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let thread = std::thread::spawn(move || {
+        // First loop iteration sees idle-active = false, then second sees idle-active = true.
+        for idle in [false, true] {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept() else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut input = String::new();
+                if reader.read_line(&mut input).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut stream = stream;
+                let data = if input.contains("idle-active") {
+                    json!(idle)
+                } else {
+                    Value::Null
+                };
+                let _ = writeln!(stream, "{}", json!({"request_id":1,"error":"success","data":data}));
+            }
+        }
+    });
+    assert_eq!(
+        wait_for_media(&path, "https://example.com/missing.mp4", &AtomicU64::new(1), 1),
+        MediaWait::Failed
+    );
+    thread.join().unwrap();
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn read_status_populates_subtitle_delay_and_scale() {
+    let path = std::env::temp_dir().join(format!("nimbus-ipc-sub-{}.sock", uuid::Uuid::new_v4()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut out = stream;
+        let replies = [
+            json!({"request_id":1,"error":"success","data":[]}),
+            json!({"request_id":2,"error":"success","data":false}),
+            json!({"request_id":3,"error":"success","data":false}),
+            json!({"request_id":4,"error":"success","data":12.5}),
+            json!({"request_id":5,"error":"success","data":120.0}),
+            json!({"request_id":6,"error":"success","data":1.25}),
+            json!({"request_id":7,"error":"success","data":80.0}),
+            json!({"request_id":8,"error":"success","data":-1.5}),
+            json!({"request_id":9,"error":"success","data":1.3}),
+        ];
+        let mut line = String::new();
+        for reply in replies {
+            line.clear();
+            let _ = reader.read_line(&mut line);
+            writeln!(out, "{reply}").unwrap();
+        }
+    });
+    let status = read_status(&path).unwrap();
+    assert_eq!(status.sub_delay, -1.5);
+    assert_eq!(status.sub_scale, 1.3);
+    thread.join().unwrap();
+    let _ = fs::remove_file(path);
+}
+

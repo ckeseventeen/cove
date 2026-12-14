@@ -31,27 +31,31 @@ fn dotenv_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn local_values() -> HashMap<String, String> {
-    let Some(contents) = dotenv_paths()
-        .into_iter()
-        .find_map(|path| fs::read_to_string(path).ok())
-    else {
-        return HashMap::new();
-    };
-    contents
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let (key, value) = line.split_once('=')?;
-            Some((
-                key.trim().to_owned(),
-                value.trim().trim_matches(['\'', '"']).to_owned(),
-            ))
-        })
-        .collect()
+static DOTENV: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+
+fn local_values() -> &'static HashMap<String, String> {
+    DOTENV.get_or_init(|| {
+        let Some(contents) = dotenv_paths()
+            .into_iter()
+            .find_map(|path| fs::read_to_string(path).ok())
+        else {
+            return HashMap::new();
+        };
+        contents
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    return None;
+                }
+                let (key, value) = line.split_once('=')?;
+                Some((
+                    key.trim().to_owned(),
+                    value.trim().trim_matches(['\'', '"']).to_owned(),
+                ))
+            })
+            .collect()
+    })
 }
 
 /// Where Baidu sends the browser back after sign-in when no other address is set; it must also be
@@ -141,7 +145,7 @@ impl TmdbConfig {
     }
 }
 
-/// One setting from the environment, the project's .env, 设置 › 服务, or a personal build; empty
+/// One setting from the environment, 设置 › 服务, the project's .env, or a personal build; empty
 /// counts as unset.
 fn setting(name: &str) -> Option<String> {
     let bundled = match name {
@@ -157,9 +161,9 @@ fn setting(name: &str) -> Option<String> {
     env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
+        .or_else(|| saved(name))
         .or_else(|| local_values().get(name).cloned())
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| saved(name))
         .or_else(|| (!bundled.trim().is_empty()).then(|| bundled.to_owned()))
 }
 

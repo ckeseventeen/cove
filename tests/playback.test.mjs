@@ -28,3 +28,17 @@ test('speed steps up and down through the list and stops at its ends', () => {
   assert.equal(stepSpeed(0.5, -1), 0.5);
   assert.deepEqual([1, 1.5, 1.25, 2].map(formatSpeed), ['1×', '1.5×', '1.25×', '2×']);
 });
+test('subtitle delay and scale helpers clamp and format cleanly', () => {
+  const { clampSubDelay, formatSubDelay, clampSubScale, formatSubScale } = mod;
+  assert.equal(clampSubDelay(90), 60);
+  assert.equal(clampSubDelay(-90), -60);
+  assert.equal(clampSubDelay(Number.NaN), 0);
+  assert.equal(clampSubDelay(0.54), 0.5);
+  assert.equal(formatSubDelay(0), '0s');
+  assert.equal(formatSubDelay(0.5), '+0.5s');
+  assert.equal(formatSubDelay(-1.5), '-1.5s');
+  assert.equal(clampSubScale(0.2), 0.5);
+  assert.equal(clampSubScale(4), 2.5);
+  assert.equal(clampSubScale(Number.NaN), 1);
+  assert.equal(formatSubScale(1.2), '120%');
+});

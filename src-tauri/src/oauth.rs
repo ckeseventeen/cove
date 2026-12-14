@@ -47,7 +47,7 @@ pub fn endpoints(provider: &str) -> Option<Endpoints> {
 }
 
 /// Saved in the Keychain for a signed-in Google Drive or OneDrive account.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct OAuthCredential {
     pub access_token: String,
     pub refresh_token: String,

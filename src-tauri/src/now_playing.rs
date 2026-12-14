@@ -12,14 +12,21 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::player::PlayerStatus;
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const REMOTE_PLAY: c_int = 1;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const REMOTE_PAUSE: c_int = 2;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const REMOTE_TOGGLE: c_int = 3;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const REMOTE_NEXT: c_int = 4;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const REMOTE_PREVIOUS: c_int = 5;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const REMOTE_SEEK: c_int = 6;
 
 /// What a track shows in the system's player.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 struct Shown<'a> {
     title: &'a str,
     artist: &'a str,
@@ -98,8 +105,16 @@ mod system {
         /// The controls live on the main thread, which owns the window they belong to.
         static CONTROLS: RefCell<Option<MediaControls>> = const { RefCell::new(None) };
     }
-    /// The cover, as a file the system reads it from.
-    static ARTWORK: Mutex<Option<String>> = Mutex::new(None);
+    /// The cover, as a file path and URL the system reads it from.
+    static ARTWORK: Mutex<Option<(std::path::PathBuf, String)>> = Mutex::new(None);
+
+    fn remove_artwork_file(previous: Option<(std::path::PathBuf, String)>, keep: Option<&std::path::Path>) {
+        if let Some((old_path, _)) = previous {
+            if keep != Some(old_path.as_path()) {
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
+    }
 
     fn on_main(change: impl FnOnce(&mut MediaControls) + Send + 'static) {
         let Some(app) = super::APP.get() else {
@@ -145,7 +160,8 @@ mod system {
     }
 
     pub fn clear() {
-        *ARTWORK.lock() = None;
+        let old = ARTWORK.lock().take();
+        remove_artwork_file(old, None);
         on_main(|controls| {
             let _ = controls.set_playback(MediaPlayback::Stopped);
         });
@@ -153,7 +169,8 @@ mod system {
 
     pub fn set_artwork(bytes: Option<&[u8]>) {
         let Some(bytes) = bytes else {
-            *ARTWORK.lock() = None;
+            let old = ARTWORK.lock().take();
+            remove_artwork_file(old, None);
             return;
         };
         // A new name for each cover, so the system does not show a cached earlier one; Windows
@@ -161,14 +178,20 @@ mod system {
         let extension = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpg" };
         let path = std::env::temp_dir().join(format!("cove-artwork-{:x}.{extension}", md5::compute(bytes)));
         if std::fs::write(&path, bytes).is_ok() {
-            *ARTWORK.lock() = Some(format!("file://{}", path.display()));
+            if let Ok(url) = url::Url::from_file_path(&path) {
+                let keep = path.clone();
+                let old = ARTWORK.lock().replace((path, url.into()));
+                remove_artwork_file(old, Some(&keep));
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 
     pub fn update(shown: &super::Shown) {
         let (title, artist, album) = (shown.title.to_owned(), shown.artist.to_owned(), shown.album.to_owned());
         let (duration, elapsed, playing) = (shown.duration, shown.elapsed, shown.playing);
-        let cover = ARTWORK.lock().clone();
+        let cover = ARTWORK.lock().as_ref().map(|(_, url)| url.clone());
         on_main(move |controls| {
             let given = |value: &str| Some(value).filter(|value| !value.trim().is_empty()).map(str::to_owned);
             let (artist, album) = (given(&artist), given(&album));
@@ -183,6 +206,14 @@ mod system {
             let _ = controls.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
         });
     }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+mod system {
+    pub fn install() {}
+    pub fn clear() {}
+    pub fn set_artwork(_bytes: Option<&[u8]>) {}
+    pub fn update(_shown: &super::Shown) {}
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -286,6 +317,29 @@ pub fn sync(status: &PlayerStatus, describe: impl FnOnce(&str) -> (String, bool)
     publish(&state);
 }
 
+const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
+
+fn allowed_artwork_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => {
+            host == "image.tmdb.org"
+                || host == "coverartarchive.org"
+                || host == "mzstatic.com"
+                || host.ends_with(".mzstatic.com")
+                || host == "archive.org"
+                || host.ends_with(".archive.org")
+        }
+        "http" => matches!(host.as_str(), "127.0.0.1" | "localhost"),
+        _ => false,
+    }
+}
+
 /// Attach richer metadata (and artwork) to the current or about-to-start file.
 pub fn set_info(info: TrackInfo) {
     let artwork = {
@@ -295,7 +349,7 @@ pub fn set_info(info: TrackInfo) {
         }
         let artwork = info.artwork_url.clone().filter(|url| {
             state.artwork.as_ref() != Some(&(info.file_id.clone(), url.clone()))
-                && (url.starts_with("https://") || url.starts_with("http://"))
+                && allowed_artwork_url(url)
         });
         if state.file_id.as_deref() == Some(info.file_id.as_str()) {
             state.revision += 1;
@@ -311,18 +365,31 @@ pub fn set_info(info: TrackInfo) {
 }
 
 async fn load_artwork(file_id: String, url: String) {
+    if !allowed_artwork_url(&url) {
+        return;
+    }
     let response = crate::http_client::metadata_http()
         .get(&url)
         .timeout(Duration::from_secs(15))
         .send()
         .await
         .and_then(|response| response.error_for_status());
-    let Ok(bytes) = (match response {
-        Ok(response) => response.bytes().await,
-        Err(error) => Err(error),
-    }) else {
+    let Ok(mut response) = response else {
         return;
     };
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_ARTWORK_BYTES as u64)
+    {
+        return;
+    }
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > MAX_ARTWORK_BYTES {
+            return;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let mut state = STATE.lock();
     if state.file_id.as_deref() != Some(file_id.as_str())
         && state.info.as_ref().map(|info| info.file_id.as_str()) != Some(file_id.as_str())
@@ -376,6 +443,7 @@ fn publish(state: &Published) {
 }
 
 /// A button pressed in the system's player, or a media key.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn remote_command(command: c_int, value: f64) {
     let Some(app) = APP.get().cloned() else {
         return;
@@ -408,4 +476,20 @@ fn remote_command(command: c_int, value: f64) {
 #[tauri::command]
 pub(crate) fn now_playing_info(info: TrackInfo) {
     set_info(info);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_artwork_url;
+
+    #[test]
+    fn artwork_url_allowlist_checks_scheme_and_host() {
+        assert!(allowed_artwork_url("https://image.tmdb.org/t/p/w500/abc.jpg"));
+        assert!(allowed_artwork_url("https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg"));
+        assert!(allowed_artwork_url("https://coverartarchive.org/release/123/front"));
+        assert!(allowed_artwork_url("http://127.0.0.1:4321/cover.jpg"));
+        assert!(!allowed_artwork_url("http://image.tmdb.org/t/p/w500/abc.jpg"));
+        assert!(!allowed_artwork_url("https://evil.example.com/payload.bin"));
+        assert!(!allowed_artwork_url("file:///etc/passwd"));
+    }
 }

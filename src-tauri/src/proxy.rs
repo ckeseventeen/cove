@@ -196,156 +196,96 @@ async fn stream(
             Err(error) => return error_response(StatusCode::BAD_GATEWAY, &error.to_string()),
         };
     let mut remote_url = file.remote_path.clone();
+    let mut from_cache = false;
     if account.account.provider == "baidu" {
-        let mut from_cache = false;
         if let Some((url, time)) = session.cached_url.clone() {
             if time.elapsed() < Duration::from_secs(240) {
                 remote_url = url;
                 from_cache = true;
             }
         }
-
-        let mut resolved_url = None;
         if !from_cache {
-            if let Some(fs_id) = remote_url.strip_prefix("baidu://") {
-                let fs_id = match fs_id.parse::<u64>() {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return error_response(StatusCode::BAD_GATEWAY, &error.to_string())
-                    }
-                };
-                let resolve_started = Instant::now();
-                remote_url = match direct::baidu_download_url(&access_token, fs_id).await {
-                    Ok(url) => url,
-                    Err(error) => {
-                        return error_response(StatusCode::BAD_GATEWAY, &error.to_string())
-                    }
-                };
-                eprintln!(
-                    "Cove stream: Baidu link resolved in {:.2}s",
-                    resolve_started.elapsed().as_secs_f64()
-                );
-                resolved_url = Some(remote_url.clone());
-            } else if !remote_url.starts_with("http://") && !remote_url.starts_with("https://") {
-                let parent_dir = std::path::Path::new(&remote_url)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("/");
-                let parent = if parent_dir.is_empty() {
-                    "/"
-                } else {
-                    parent_dir
-                };
-                if let Ok(entries) = direct::browse("baidu", &access_token, parent).await {
-                    if let Some(entry) = entries
-                        .into_iter()
-                        .find(|e| e.path == remote_url || e.name == file.display_name)
-                    {
-                        if let Ok(fs_id) = entry.id.parse::<u64>() {
-                            if let Ok(url) = direct::baidu_download_url(&access_token, fs_id).await
-                            {
-                                remote_url = url;
-                                resolved_url = Some(remote_url.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !from_cache
-            && resolved_url.is_none()
-            && !remote_url.starts_with("http://")
-            && !remote_url.starts_with("https://")
-        {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "未能获取百度网盘文件链接，请刷新目录后重试",
-            );
-        }
-        // A cached link already carries the access token; only fresh links need it.
-        if !from_cache {
-            match url::Url::parse(&remote_url) {
-                Ok(mut parsed) => {
-                    parsed
-                        .query_pairs_mut()
-                        .append_pair("access_token", &access_token);
-                    remote_url = parsed.into();
-
-                    if resolved_url.is_some() {
-                        let mut sessions = context.sessions.write().await;
-                        if let Some(s) = sessions.get_mut(&query.token) {
-                            s.cached_url = Some((remote_url.clone(), Instant::now()));
-                        }
-                    }
-                }
-                Err(error) => {
-                    return error_response(StatusCode::BAD_GATEWAY, &error.to_string())
-                }
-            }
+            remote_url = match resolve_baidu_url(
+                &context,
+                &query.token,
+                &file,
+                access_token.as_str(),
+                &remote_url,
+            )
+            .await
+            {
+                Ok(url) => url,
+                Err(response) => return *response,
+            };
         }
     }
-    let mut upstream = context.http.get(&remote_url);
-    upstream = if account.account.provider == "webdav" {
-        upstream.basic_auth(
-            account.account.username.as_deref().unwrap_or_default(),
-            Some(access_token.as_str()),
-        )
-    } else if account.account.provider == "baidu" {
-        upstream.header(header::USER_AGENT, "pan.baidu.com")
-    } else {
-        upstream.bearer_auth(access_token)
-    };
-    if let Some(range) = request_headers.get(header::RANGE) {
-        upstream = upstream.header(header::RANGE, range);
-    } else if account.account.provider == "baidu" {
-        // Baidu's CDN can leave a full-file request waiting without response headers.
-        // mpv/FFmpeg begins with such a probe, so explicitly request a streamable range.
-        upstream = upstream.header(header::RANGE, "bytes=0-8388607");
-    }
-    if let Some(if_range) = request_headers.get(header::IF_RANGE) {
-        upstream = upstream.header(header::IF_RANGE, if_range);
-    }
 
-    let upstream_started = Instant::now();
-    let upstream = match upstream.send().await {
+    let mut upstream = match send_upstream(
+        &context,
+        &account.account.provider,
+        account.account.username.as_deref().unwrap_or_default(),
+        access_token.as_str(),
+        &remote_url,
+        &request_headers,
+        session.pinned,
+    )
+    .await
+    {
         Ok(response) => response,
-        Err(error) => {
-            if account.account.provider == "baidu" {
-                let error = error.without_url();
-                eprintln!(
-                    "Cove stream upstream via proxy failed ({error}), retrying directly..."
-                );
-                let mut direct_request = context
-                    .direct_http
-                    .get(&remote_url)
-                    .header(header::USER_AGENT, "pan.baidu.com");
-                if let Some(range) = request_headers.get(header::RANGE) {
-                    direct_request = direct_request.header(header::RANGE, range);
-                } else {
-                    direct_request = direct_request.header(header::RANGE, "bytes=0-8388607");
-                }
-                if let Some(if_range) = request_headers.get(header::IF_RANGE) {
-                    direct_request = direct_request.header(header::IF_RANGE, if_range);
-                }
-                match direct_request.send().await {
-                    Ok(response) => response,
-                    Err(e) => {
-                        return error_response(
-                            StatusCode::BAD_GATEWAY,
-                            &format!("{error} (直连重试失败: {})", e.without_url()),
-                        )
-                    }
-                }
-            } else {
-                return error_response(StatusCode::BAD_GATEWAY, &error.without_url().to_string());
+        Err(response) => return *response,
+    };
+
+    if account.account.provider == "baidu" && !upstream.status().is_success() {
+        {
+            let mut sessions = context.sessions.write().await;
+            if let Some(s) = sessions.get_mut(&query.token) {
+                s.cached_url = None;
             }
         }
-    };
-    eprintln!(
-        "Cove stream: upstream headers received in {:.2}s",
-        upstream_started.elapsed().as_secs_f64()
-    );
+        if from_cache
+            && matches!(
+                upstream.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
+            )
+        {
+            let (_, fresh_token) = match crate::credentials::get(
+                &context.store,
+                &context.credentials,
+                &file.account_id,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(error) => return error_response(StatusCode::BAD_GATEWAY, &error.to_string()),
+            };
+            let fresh_url = match resolve_baidu_url(
+                &context,
+                &query.token,
+                &file,
+                fresh_token.as_str(),
+                &file.remote_path,
+            )
+            .await
+            {
+                Ok(url) => url,
+                Err(response) => return *response,
+            };
+            upstream = match send_upstream(
+                &context,
+                &account.account.provider,
+                account.account.username.as_deref().unwrap_or_default(),
+                fresh_token.as_str(),
+                &fresh_url,
+                &request_headers,
+                session.pinned,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(response) => return *response,
+            };
+        }
+    }
     let status = upstream.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         let mut response = Response::builder().status(status);
@@ -399,6 +339,134 @@ async fn stream(
                 &format!("无法建立播放响应：{error}"),
             )
         })
+}
+
+async fn resolve_baidu_url(
+    context: &ProxyContext,
+    token: &str,
+    file: &crate::model::MediaFile,
+    access_token: &str,
+    initial_remote: &str,
+) -> std::result::Result<String, Box<Response<Body>>> {
+    let mut remote_url = initial_remote.to_owned();
+    let mut resolved_url = None;
+    if let Some(fs_id) = remote_url.strip_prefix("baidu://") {
+        let fs_id = fs_id
+            .parse::<u64>()
+            .map_err(|error| Box::new(error_response(StatusCode::BAD_GATEWAY, &error.to_string())))?;
+        let resolve_started = Instant::now();
+        remote_url = direct::baidu_download_url(access_token, fs_id)
+            .await
+            .map_err(|error| Box::new(error_response(StatusCode::BAD_GATEWAY, &error.to_string())))?;
+        eprintln!(
+            "Cove stream: Baidu link resolved in {:.2}s",
+            resolve_started.elapsed().as_secs_f64()
+        );
+        resolved_url = Some(remote_url.clone());
+    } else if !remote_url.starts_with("http://") && !remote_url.starts_with("https://") {
+        let parent_dir = std::path::Path::new(&remote_url)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("/");
+        let parent = if parent_dir.is_empty() { "/" } else { parent_dir };
+        if let Ok(entries) = direct::browse("baidu", &file.account_id, access_token, parent).await {
+            if let Some(entry) = entries
+                .into_iter()
+                .find(|e| e.path == remote_url || e.name == file.display_name)
+            {
+                if let Ok(fs_id) = entry.id.parse::<u64>() {
+                    if let Ok(url) = direct::baidu_download_url(access_token, fs_id).await {
+                        remote_url = url;
+                        resolved_url = Some(remote_url.clone());
+                    }
+                }
+            }
+        }
+    }
+    if resolved_url.is_none()
+        && !remote_url.starts_with("http://")
+        && !remote_url.starts_with("https://")
+    {
+        return Err(Box::new(error_response(
+            StatusCode::BAD_GATEWAY,
+            "未能获取百度网盘文件链接，请刷新目录后重试",
+        )));
+    }
+    let mut parsed = url::Url::parse(&remote_url)
+        .map_err(|error| Box::new(error_response(StatusCode::BAD_GATEWAY, &error.to_string())))?;
+    if !parsed.query_pairs().any(|(key, _)| key == "access_token") {
+        parsed
+            .query_pairs_mut()
+            .append_pair("access_token", access_token);
+    }
+    let final_url: String = parsed.into();
+    if resolved_url.is_some() {
+        let mut sessions = context.sessions.write().await;
+        if let Some(s) = sessions.get_mut(token) {
+            s.cached_url = Some((final_url.clone(), Instant::now()));
+        }
+    }
+    Ok(final_url)
+}
+
+async fn send_upstream(
+    context: &ProxyContext,
+    provider: &str,
+    username: &str,
+    access_token: &str,
+    remote_url: &str,
+    request_headers: &HeaderMap,
+    pinned: bool,
+) -> std::result::Result<reqwest::Response, Box<Response<Body>>> {
+    let build = |client: &reqwest::Client| {
+        let mut req = client.get(remote_url);
+        req = if provider == "webdav" {
+            req.basic_auth(username, Some(access_token))
+        } else if provider == "baidu" {
+            req.header(header::USER_AGENT, "pan.baidu.com")
+        } else {
+            req.bearer_auth(access_token)
+        };
+        if let Some(range) = request_headers.get(header::RANGE) {
+            req = req.header(header::RANGE, range);
+        } else if provider == "baidu" && !pinned {
+            // Baidu's CDN can leave a full-file request waiting without response headers.
+            // mpv/FFmpeg begins with such a probe, so explicitly request a streamable range.
+            req = req.header(header::RANGE, "bytes=0-8388607");
+        }
+        if let Some(if_range) = request_headers.get(header::IF_RANGE) {
+            req = req.header(header::IF_RANGE, if_range);
+        }
+        req
+    };
+    let upstream_started = Instant::now();
+    let response = match build(&context.http).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            if provider == "baidu" {
+                let error = error.without_url();
+                eprintln!(
+                    "Cove stream upstream via proxy failed ({error}), retrying directly..."
+                );
+                build(&context.direct_http).send().await.map_err(|e| {
+                    Box::new(error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("{error} (直连重试失败: {})", e.without_url()),
+                    ))
+                })?
+            } else {
+                return Err(Box::new(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &error.without_url().to_string(),
+                )));
+            }
+        }
+    };
+    eprintln!(
+        "Cove stream: upstream headers received in {:.2}s",
+        upstream_started.elapsed().as_secs_f64()
+    );
+    Ok(response)
 }
 
 #[cfg(test)]

@@ -95,6 +95,9 @@ pub fn apply_min_size(window: &WebviewWindow) {
 }
 
 fn fit_min_size(window: &WebviewWindow, level: f64) {
+    if crate::player::is_floating() {
+        return;
+    }
     let monitor = window.current_monitor().ok().flatten();
     let (mut width, mut height) = (MIN_SIZE.0 * level, MIN_SIZE.1 * level);
     // Never ask for more than the screen can show.

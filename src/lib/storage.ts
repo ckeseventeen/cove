@@ -21,14 +21,14 @@ export function samePath(left: string, right: string): boolean {
 }
 export function validFolderName(name: string): boolean {
   const value = name.trim();
-  return value.length > 0 && value !== '.' && value !== '..' && !/[\/\x00]/.test(value);
+  return value.length > 0 && value !== '.' && value !== '..' && !/[\/\\\x00]/.test(value);
 }
 
 export type EntryKind = 'folder' | 'video' | 'audio' | 'pdf' | 'document' | 'image' | 'text' | 'archive' | 'other';
 
 const KINDS: [EntryKind, string, string[]][] = [
-  ['video', '影片', ['mp4', 'mkv', 'mov', 'avi', 'wmv', 'flv', 'ts', 'm2ts', 'webm', 'm4v']],
-  ['audio', '音频', ['mp3', 'flac', 'm4a', 'wav', 'aac', 'ogg', 'opus', 'ape']],
+  ['video', '影片', ['mp4', 'mkv', 'mov', 'avi', 'wmv', 'flv', 'ts', 'm2ts', 'webm', 'm4v', 'rmvb', 'rm', 'mpg', 'mpeg', 'vob']],
+  ['audio', '音频', ['mp3', 'flac', 'm4a', 'wav', 'aac', 'ogg', 'opus', 'ape', 'wma', 'aiff']],
   ['image', '图像', ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'heic', 'tiff']],
   ['pdf', 'PDF 文稿', ['pdf']],
   ['text', '文本', ['txt', 'md', 'markdown', 'json', 'yaml', 'yml', 'log', 'csv', 'xml', 'html', 'css', 'js', 'ts', 'rs', 'py', 'sh', 'toml', 'sql', 'srt', 'ass', 'lrc', 'nfo', 'ini']],

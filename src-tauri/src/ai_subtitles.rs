@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    sync::{LazyLock, OnceLock},
     time::Duration,
 };
 
@@ -9,11 +11,36 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{Emitter, Manager, State};
+use tokio::sync::watch;
 
 use crate::{
     error::{NimbusError, Result},
     AppState,
 };
+
+const AI_KEYRING_SERVICE: &str = "app.cove.desktop.ai";
+const AI_PROVIDERS: [&str; 4] = ["siliconflow", "groq", "openai", "custom"];
+
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static ACTIVE_JOBS: LazyLock<parking_lot::Mutex<HashMap<String, ActiveJob>>> =
+    LazyLock::new(Default::default);
+
+pub fn init(data_dir: &Path) {
+    let _ = DATA_DIR.set(data_dir.to_path_buf());
+}
+
+struct ActiveJob {
+    cancel: watch::Sender<bool>,
+    progress: SubtitleProgress,
+}
+
+struct ActiveJobGuard(String);
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        ACTIVE_JOBS.lock().remove(&self.0);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +52,54 @@ pub struct AiSubtitleConfig {
     pub mode: String,             // "original" | "translate_zh" | "bilingual"
     pub scope: String,            // "full" | "preview"
     pub language: Option<String>, // "auto" | "zh" | "en" | "ja" | "ko" etc.
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSubtitleSettingsFile {
+    pub provider: String,
+    pub mode: String,
+    pub scope: String,
+    pub language: String,
+    pub custom_base_url: String,
+    pub custom_model: String,
+}
+
+impl Default for AiSubtitleSettingsFile {
+    fn default() -> Self {
+        Self {
+            provider: "siliconflow".into(),
+            mode: "translate_zh".into(),
+            scope: "preview".into(),
+            language: "auto".into(),
+            custom_base_url: String::new(),
+            custom_model: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSubtitleSettingsView {
+    pub provider: String,
+    pub mode: String,
+    pub scope: String,
+    pub language: String,
+    pub custom_base_url: String,
+    pub custom_model: String,
+    pub saved_keys: HashMap<String, bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSubtitleSettingsSave {
+    pub provider: Option<String>,
+    pub mode: Option<String>,
+    pub scope: Option<String>,
+    pub language: Option<String>,
+    pub custom_base_url: Option<String>,
+    pub custom_model: Option<String>,
+    pub api_keys: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +214,225 @@ fn resolve_service(config: &AiSubtitleConfig) -> Result<Service> {
             }
         }
     })
+}
+
+fn legacy_root_dir() -> PathBuf {
+    // Windows names the home folder USERPROFILE.
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".cove")
+}
+
+fn legacy_subtitles_dir() -> PathBuf {
+    legacy_root_dir().join("subtitles")
+}
+
+pub fn get_subtitles_dir() -> PathBuf {
+    let dir = DATA_DIR
+        .get()
+        .map(|d| d.join("Subtitles"))
+        .unwrap_or_else(legacy_subtitles_dir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn find_cached_srt(file_id: &str) -> Option<PathBuf> {
+    let primary = get_subtitles_dir().join(format!("{file_id}.srt"));
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let legacy = legacy_subtitles_dir().join(format!("{file_id}.srt"));
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+pub(crate) fn remove_for_files(file_ids: &[String]) {
+    let primary_dir = DATA_DIR
+        .get()
+        .map(|d| d.join("Subtitles"))
+        .unwrap_or_else(legacy_subtitles_dir);
+    let legacy_dir = legacy_subtitles_dir();
+    for file_id in file_ids {
+        if validate_file_id(file_id).is_err() {
+            continue;
+        }
+        let _ = fs::remove_file(primary_dir.join(format!("{file_id}.srt")));
+        if legacy_dir != primary_dir {
+            let _ = fs::remove_file(legacy_dir.join(format!("{file_id}.srt")));
+        }
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(legacy_root_dir)
+        .join("ai_subtitles.json")
+}
+
+fn normalize_settings(settings: &mut AiSubtitleSettingsFile) {
+    if !AI_PROVIDERS.contains(&settings.provider.as_str()) {
+        settings.provider = "siliconflow".into();
+    }
+    if !matches!(settings.mode.as_str(), "original" | "translate_zh" | "bilingual") {
+        settings.mode = "translate_zh".into();
+    }
+    if !matches!(settings.scope.as_str(), "full" | "preview") {
+        settings.scope = "preview".into();
+    }
+    let lang = settings.language.trim().to_owned();
+    settings.language = if lang.is_empty() { "auto".into() } else { lang };
+    settings.custom_base_url = settings.custom_base_url.trim().to_owned();
+    settings.custom_model = settings.custom_model.trim().to_owned();
+}
+
+fn load_settings_from(path: &Path) -> AiSubtitleSettingsFile {
+    let mut settings = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<AiSubtitleSettingsFile>(&bytes).ok())
+        .unwrap_or_default();
+    normalize_settings(&mut settings);
+    settings
+}
+
+fn save_settings_to(path: &Path, settings: &AiSubtitleSettingsFile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut clean = settings.clone();
+    normalize_settings(&mut clean);
+    let staging = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    fs::write(&staging, serde_json::to_vec_pretty(&clean)?)?;
+    fs::rename(&staging, path)?;
+    Ok(())
+}
+
+fn key_entry_name(provider: &str) -> String {
+    format!("key:{provider}")
+}
+
+fn has_any_provider_key() -> bool {
+    AI_PROVIDERS.iter().any(|provider| {
+        crate::credentials::secret_get(AI_KEYRING_SERVICE, &key_entry_name(provider))
+            .ok()
+            .is_some_and(|val| !val.trim().is_empty())
+    })
+}
+
+fn load_provider_key(provider: &str, default_provider: &str) -> Option<String> {
+    if let Ok(value) = crate::credentials::secret_get(AI_KEYRING_SERVICE, &key_entry_name(provider)) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if provider != "custom" && provider == default_provider && !has_any_provider_key() {
+        if let Ok(legacy) = crate::credentials::secret_get(AI_KEYRING_SERVICE, "last-used") {
+            let trimmed = legacy.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn save_provider_key(provider: &str, value: &str, default_provider: &str) -> Result<()> {
+    if !AI_PROVIDERS.contains(&provider) {
+        return Err(NimbusError::Validation(format!("未知的 AI 服务：{provider}")));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        crate::credentials::secret_delete(AI_KEYRING_SERVICE, &key_entry_name(provider));
+        if provider == default_provider && !has_any_provider_key() {
+            crate::credentials::secret_delete(AI_KEYRING_SERVICE, "last-used");
+        }
+    } else {
+        crate::credentials::secret_set(AI_KEYRING_SERVICE, &key_entry_name(provider), trimmed)?;
+    }
+    Ok(())
+}
+
+fn saved_keys_map(default_provider: &str) -> HashMap<String, bool> {
+    let any_per_provider = has_any_provider_key();
+    let has_legacy = !any_per_provider
+        && crate::credentials::secret_get(AI_KEYRING_SERVICE, "last-used")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    AI_PROVIDERS
+        .iter()
+        .map(|provider| {
+            let direct = crate::credentials::secret_get(AI_KEYRING_SERVICE, &key_entry_name(provider))
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            let present = direct || (has_legacy && *provider == default_provider && *provider != "custom");
+            ((*provider).to_owned(), present)
+        })
+        .collect()
+}
+
+fn build_settings_view(settings: AiSubtitleSettingsFile) -> AiSubtitleSettingsView {
+    let saved_keys = saved_keys_map(&settings.provider);
+    AiSubtitleSettingsView {
+        provider: settings.provider,
+        mode: settings.mode,
+        scope: settings.scope,
+        language: settings.language,
+        custom_base_url: settings.custom_base_url,
+        custom_model: settings.custom_model,
+        saved_keys,
+    }
+}
+
+#[tauri::command]
+pub async fn ai_subtitle_settings_get() -> Result<AiSubtitleSettingsView> {
+    tokio::task::spawn_blocking(|| build_settings_view(load_settings_from(&settings_file_path())))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))
+}
+
+#[tauri::command]
+pub async fn ai_subtitle_settings_save(patch: AiSubtitleSettingsSave) -> Result<AiSubtitleSettingsView> {
+    tokio::task::spawn_blocking(move || -> Result<AiSubtitleSettingsView> {
+        let path = settings_file_path();
+        let mut settings = load_settings_from(&path);
+        let prev_default = settings.provider.clone();
+        if let Some(provider) = patch.provider {
+            if !AI_PROVIDERS.contains(&provider.as_str()) {
+                return Err(NimbusError::Validation(format!("未知的 AI 服务：{provider}")));
+            }
+            settings.provider = provider;
+        }
+        if let Some(mode) = patch.mode {
+            settings.mode = mode;
+        }
+        if let Some(scope) = patch.scope {
+            settings.scope = scope;
+        }
+        if let Some(language) = patch.language {
+            settings.language = language;
+        }
+        if let Some(custom_base_url) = patch.custom_base_url {
+            settings.custom_base_url = custom_base_url;
+        }
+        if let Some(custom_model) = patch.custom_model {
+            settings.custom_model = custom_model;
+        }
+        normalize_settings(&mut settings);
+        if let Some(api_keys) = patch.api_keys {
+            for (provider, value) in api_keys {
+                save_provider_key(&provider, &value, &prev_default)?;
+            }
+        }
+        save_settings_to(&path, &settings)?;
+        Ok(build_settings_view(settings))
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 /// Chunks listed by ffmpeg's `-segment_list_type csv` (`name,start,end` per line), each with
@@ -300,6 +594,15 @@ fn quiet(command: &mut Command) -> &mut Command {
     command
 }
 
+fn quiet_tokio(command: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn find_ffmpeg() -> Option<PathBuf> {
     // On Windows, an ffmpeg.exe placed beside Cove.exe comes first.
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("ffmpeg.exe")));
@@ -343,12 +646,14 @@ fn format_srt_timestamp(seconds: f64) -> String {
 
 fn build_srt_content(segments: &[SubtitleSegment], mode: &str) -> String {
     let mut srt = String::new();
-    for (i, seg) in segments.iter().enumerate() {
+    let mut cue = 0usize;
+    for seg in segments {
         let text = seg.text.trim();
         if text.is_empty() {
             continue;
         }
-        srt.push_str(&(i + 1).to_string());
+        cue += 1;
+        srt.push_str(&cue.to_string());
         srt.push('\n');
         srt.push_str(&format!(
             "{} --> {}\n",
@@ -379,23 +684,75 @@ fn build_srt_content(segments: &[SubtitleSegment], mode: &str) -> String {
     srt
 }
 
-pub fn get_subtitles_dir() -> PathBuf {
-    // Windows names the home folder USERPROFILE.
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_else(|| ".".into());
-    let dir = PathBuf::from(home).join(".cove").join("subtitles");
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
-
 #[tauri::command]
 pub async fn ai_subtitles_cached(file_id: String) -> Result<Option<String>> {
     validate_file_id(&file_id)?;
-    let srt_path = get_subtitles_dir().join(format!("{}.srt", file_id));
-    if srt_path.is_file() {
-        Ok(Some(srt_path.to_string_lossy().to_string()))
+    Ok(find_cached_srt(&file_id).map(|path| path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn ai_subtitles_status(file_id: String) -> Result<Option<SubtitleProgress>> {
+    validate_file_id(&file_id)?;
+    Ok(ACTIVE_JOBS.lock().get(&file_id).map(|job| job.progress.clone()))
+}
+
+#[tauri::command]
+pub async fn ai_subtitles_cancel(
+    file_id: String,
+    window: tauri::WebviewWindow,
+) -> Result<bool> {
+    validate_file_id(&file_id)?;
+    let cancelled = if let Some(job) = ACTIVE_JOBS.lock().get_mut(&file_id) {
+        let _ = job.cancel.send(true);
+        job.progress = SubtitleProgress {
+            file_id: file_id.clone(),
+            stage: "cancelled".into(),
+            percent: 0,
+            message: "已取消生成字幕".into(),
+        };
+        Some(job.progress.clone())
     } else {
-        Ok(None)
+        None
+    };
+    if let Some(progress) = cancelled {
+        let _ = window.app_handle().emit("ai-subtitles-progress", progress);
+        Ok(true)
+    } else {
+        Ok(false)
     }
+}
+
+#[tauri::command]
+pub async fn ai_subtitles_delete(
+    file_id: String,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool> {
+    validate_file_id(&file_id)?;
+    let primary = get_subtitles_dir().join(format!("{file_id}.srt"));
+    let legacy = legacy_subtitles_dir().join(format!("{file_id}.srt"));
+    let mut removed_any = false;
+    let mut track_removed = false;
+    for path in [primary, legacy] {
+        if path.is_file() {
+            fs::remove_file(&path)?;
+            removed_any = true;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        if state
+            .player
+            .remove_subtitle_by_path(&file_id, &path_str)
+            .await
+            .unwrap_or(false)
+        {
+            track_removed = true;
+        }
+    }
+    if track_removed {
+        let snapshot = state.player.status().await;
+        let _ = window.app_handle().emit("nimbus-player-state", &snapshot);
+    }
+    Ok(removed_any)
 }
 
 /// Loading a file drops its external subtitle tracks, so subtitles generated earlier are
@@ -404,10 +761,9 @@ pub(crate) async fn restore_saved(app: &tauri::AppHandle, state: &AppState, file
     if validate_file_id(file_id).is_err() {
         return;
     }
-    let srt_path = get_subtitles_dir().join(format!("{file_id}.srt"));
-    if !srt_path.is_file() {
+    let Some(srt_path) = find_cached_srt(file_id) else {
         return;
-    }
+    };
     let path = srt_path.to_string_lossy();
     if let Ok(true) = state.player.add_subtitle_for_file(file_id, &path).await {
         let snapshot = state.player.status().await;
@@ -415,28 +771,144 @@ pub(crate) async fn restore_saved(app: &tauri::AppHandle, state: &AppState, file
     }
 }
 
+async fn wait_cancel(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn cancel_error() -> NimbusError {
+    NimbusError::Validation("已取消生成字幕".into())
+}
+
 #[tauri::command]
 pub async fn ai_subtitles_generate(
     file_id: String,
-    config: AiSubtitleConfig,
+    mut config: AiSubtitleConfig,
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SubtitleResult> {
     validate_file_id(&file_id)?;
+
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let initial_progress = SubtitleProgress {
+        file_id: file_id.clone(),
+        stage: "starting".into(),
+        percent: 3,
+        message: "正在准备音频…".into(),
+    };
+    {
+        let mut jobs = ACTIVE_JOBS.lock();
+        if jobs.contains_key(&file_id) {
+            return Err(NimbusError::Validation("正在为该视频生成字幕，请稍候".into()));
+        }
+        jobs.insert(
+            file_id.clone(),
+            ActiveJob {
+                cancel: cancel_tx,
+                progress: initial_progress.clone(),
+            },
+        );
+    }
+    let _job_guard = ActiveJobGuard(file_id.clone());
+
+    let app_handle = window.app_handle().clone();
+    let emit_progress = |stage: &str, percent: u32, message: &str| {
+        let progress = SubtitleProgress {
+            file_id: file_id.clone(),
+            stage: stage.into(),
+            percent,
+            message: message.into(),
+        };
+        if let Some(job) = ACTIVE_JOBS.lock().get_mut(&file_id) {
+            job.progress = progress.clone();
+        }
+        let _ = app_handle.emit("ai-subtitles-progress", progress);
+    };
+
+    // Resolve API key from input or Keychain.
+    let provider_for_key = config.provider.clone();
+    let entered_key = config.api_key.trim().to_owned();
+    if entered_key.is_empty() {
+        let loaded = tokio::task::spawn_blocking(move || {
+            let settings = load_settings_from(&settings_file_path());
+            load_provider_key(&provider_for_key, &settings.provider)
+        })
+        .await
+        .map_err(|e| NimbusError::Internal(e.to_string()))?;
+        config.api_key = loaded.unwrap_or_default();
+        if config.api_key.is_empty() && config.provider != "custom" {
+            return Err(NimbusError::Validation("请先填写或保存 AI 字幕服务的 API Key".into()));
+        }
+    } else if AI_PROVIDERS.contains(&provider_for_key.as_str()) {
+        let key_to_save = entered_key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let settings = load_settings_from(&settings_file_path());
+            save_provider_key(&provider_for_key, &key_to_save, &settings.provider)
+        })
+        .await;
+    }
+
     // Settings problems surface before any audio is read.
     let service = resolve_service(&config)?;
-    let app_handle = window.app_handle().clone();
     let file = state.store.get_media_file(&file_id)?;
 
-    // 1. Determine media source input
+    // 1. Determine media source input (offline copy > local/SMB > pinned proxy)
     let provider = state.store.get_account(&file.account_id)?.account.provider;
-    let media_input = if file.account_id == "local" {
-        crate::paths::native(&file.remote_path).to_string_lossy().into_owned()
+    let (media_input, pinned_token) = if let Some(copy) = crate::offline::local_copy(&file) {
+        (copy.to_string_lossy().into_owned(), None)
+    } else if file.account_id == "local" {
+        (crate::paths::native(&file.remote_path).to_string_lossy().into_owned(), None)
     } else if provider == "smb" {
-        crate::smb::local_file(&state, &file.account_id, &file.remote_path).await?.to_string_lossy().into_owned()
+        (
+            crate::smb::local_file(&state, &file.account_id, &file.remote_path)
+                .await?
+                .to_string_lossy()
+                .into_owned(),
+            None,
+        )
     } else {
-        state.proxy.create_url(file_id.clone()).await
+        let (url, token) = state.proxy.create_download_url(file_id.clone()).await;
+        (url, Some(token))
     };
+
+    let result = generate_with_input(
+        &file_id,
+        &config,
+        &service,
+        &media_input,
+        &state,
+        &app_handle,
+        &emit_progress,
+        &mut cancel_rx,
+    )
+    .await;
+
+    if let Some(token) = pinned_token {
+        state.proxy.release(&token).await;
+    }
+
+    if let Err(err) = &result {
+        if err.to_string() == "已取消生成字幕" {
+            emit_progress("cancelled", 0, "已取消生成字幕");
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generate_with_input(
+    file_id: &str,
+    config: &AiSubtitleConfig,
+    service: &Service,
+    media_input: &str,
+    state: &AppState,
+    app_handle: &tauri::AppHandle,
+    emit_progress: &(impl Fn(&str, u32, &str) + Sync),
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<SubtitleResult> {
     if media_input.starts_with('-') {
         return Err(NimbusError::Validation("无效的媒体路径".into()));
     }
@@ -449,18 +921,6 @@ pub async fn ai_subtitles_generate(
         })
     })?;
 
-    let emit_progress = |stage: &str, percent: u32, message: &str| {
-        let _ = app_handle.emit(
-            "ai-subtitles-progress",
-            SubtitleProgress {
-                file_id: file_id.clone(),
-                stage: stage.into(),
-                percent,
-                message: message.into(),
-            },
-        );
-    };
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
@@ -472,12 +932,20 @@ pub async fn ai_subtitles_generate(
     if translate && service.custom {
         emit_progress("checking", 5, "正在检查翻译服务...");
         let lines = ["Hello.".to_owned()];
-        let probe = translate_batch(&client, &service, config.api_key.trim(), &lines).await;
+        let probe = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+            res = translate_batch(&client, service, config.api_key.trim(), &lines) => res,
+        };
         if let Err(reason) = probe {
             return Err(NimbusError::Validation(format!(
                 "自定义服务无法翻译（{reason}），请选择“原文”或检查服务后重试"
             )));
         }
+    }
+
+    if *cancel_rx.borrow() {
+        return Err(cancel_error());
     }
 
     emit_progress("extracting", 10, "正在从视频提取音频轨...");
@@ -489,8 +957,13 @@ pub async fn ai_subtitles_generate(
         .await
         .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
     let list_path = work_dir.join("chunks.csv");
-    let mut cmd = Command::new(&ffmpeg_bin);
-    cmd.arg("-y");
+    let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+    quiet_tokio(&mut cmd);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .arg("-y");
 
     if config.scope == "preview" {
         cmd.args(["-t", "300"]);
@@ -498,7 +971,7 @@ pub async fn ai_subtitles_generate(
 
     cmd.args([
         "-i",
-        &media_input,
+        media_input,
         "-vn",
         "-ac",
         "1",
@@ -521,10 +994,20 @@ pub async fn ai_subtitles_generate(
     .arg(&list_path)
     .arg(work_dir.join("chunk_%04d.mp3"));
 
-    let extract_output = tokio::task::spawn_blocking(move || quiet(&mut cmd).output())
-        .await
-        .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
+    let child = cmd
+        .spawn()
         .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
+
+    let extract_output = tokio::select! {
+        biased;
+        _ = wait_cancel(cancel_rx) => {
+            // wait_with_output consumes `child`, and dropping the future triggers kill_on_drop(true).
+            return Err(cancel_error());
+        }
+        res = child.wait_with_output() => {
+            res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
+        }
+    };
 
     let chunks = tokio::fs::read_to_string(&list_path)
         .await
@@ -538,6 +1021,9 @@ pub async fn ai_subtitles_generate(
     // 2. Transcribe chunk by chunk, placing each chunk's segments on the video's timeline
     let mut segments = Vec::new();
     for (index, (path, start)) in chunks.iter().enumerate() {
+        if *cancel_rx.borrow() {
+            return Err(cancel_error());
+        }
         let message = if chunks.len() > 1 {
             format!("AI 正在识别语音（{}/{}）...", index + 1, chunks.len())
         } else {
@@ -554,7 +1040,11 @@ pub async fn ai_subtitles_generate(
         if audio.len() as u64 > UPLOAD_LIMIT {
             return Err(NimbusError::Validation("音频文件过大，限制 25MB".into()));
         }
-        let response = transcribe(&client, &service, &config, audio).await?;
+        let response = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+            res = transcribe(&client, service, config, audio) => res?,
+        };
         segments.extend(chunk_segments(&response, *start)?);
     }
 
@@ -569,6 +1059,9 @@ pub async fn ai_subtitles_generate(
         let api_key = config.api_key.trim();
         let batches = segments.len().div_ceil(TRANSLATION_BATCH);
         for (index, chunk) in segments.chunks_mut(TRANSLATION_BATCH).enumerate() {
+            if *cancel_rx.borrow() {
+                return Err(cancel_error());
+            }
             let message = if batches > 1 {
                 format!("正在进行智能中文翻译（{}/{}）...", index + 1, batches)
             } else {
@@ -577,9 +1070,17 @@ pub async fn ai_subtitles_generate(
             emit_progress("translating", 75 + (15 * index / batches) as u32, &message);
             let lines: Vec<String> = chunk.iter().map(|s| s.text.clone()).collect();
             // One retry: a model now and then merges or splits a line.
-            let mut translated = translate_batch(&client, &service, api_key, &lines).await;
+            let mut translated = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+                res = translate_batch(&client, service, api_key, &lines) => res,
+            };
             if translated.is_err() {
-                translated = translate_batch(&client, &service, api_key, &lines).await;
+                translated = tokio::select! {
+                    biased;
+                    _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+                    res = translate_batch(&client, service, api_key, &lines) => res,
+                };
             }
             match translated {
                 Ok(translated) => {
@@ -600,8 +1101,8 @@ pub async fn ai_subtitles_generate(
     emit_progress("saving", 90, "正在构建时间轴并装载字幕...");
 
     let srt_content = build_srt_content(&segments, &config.mode);
-    validate_file_id(&file_id)?;
-    let srt_path = get_subtitles_dir().join(format!("{}.srt", file_id));
+    validate_file_id(file_id)?;
+    let srt_path = get_subtitles_dir().join(format!("{file_id}.srt"));
     tokio::fs::write(&srt_path, srt_content)
         .await
         .map_err(|e| NimbusError::Internal(format!("写入字幕文件失败：{e}")))?;
@@ -610,7 +1111,7 @@ pub async fn ai_subtitles_generate(
     let srt_str = srt_path.to_string_lossy().to_string();
     let applied = state
         .player
-        .add_subtitle_for_file(&file_id, &srt_str)
+        .add_subtitle_for_file(file_id, &srt_str)
         .await?;
     let snapshot = state.player.status().await;
     let _ = app_handle.emit("nimbus-player-state", &snapshot);
@@ -626,7 +1127,7 @@ pub async fn ai_subtitles_generate(
     );
 
     Ok(SubtitleResult {
-        file_id,
+        file_id: file_id.to_owned(),
         srt_path: srt_str,
         segment_count: segments.len(),
         applied,
@@ -657,6 +1158,49 @@ mod regression_tests {
     fn timestamp_rounding_carries_into_next_minute() {
         assert_eq!(format_srt_timestamp(59.9999), "00:01:00,000");
         assert_eq!(format_srt_timestamp(-2.0), "00:00:00,000");
+    }
+    #[test]
+    fn srt_cue_numbers_stay_sequential_when_empty_segments_are_skipped() {
+        let segments = vec![
+            SubtitleSegment { start: 0.0, end: 1.0, text: "第一句".into(), translation: None },
+            SubtitleSegment { start: 1.0, end: 2.0, text: "   ".into(), translation: None },
+            SubtitleSegment { start: 2.0, end: 3.0, text: "第二句".into(), translation: None },
+        ];
+        let srt = build_srt_content(&segments, "original");
+        assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:01,000\n第一句\n\n2\n00:00:02,000 --> 00:00:03,000\n第二句\n\n"));
+    }
+    #[test]
+    fn settings_file_round_trips_and_normalizes_invalid_values() {
+        let dir = std::env::temp_dir().join(format!("cove-ai-settings-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("ai_subtitles.json");
+        let saved = AiSubtitleSettingsFile {
+            provider: "groq".into(),
+            mode: "bilingual".into(),
+            scope: "full".into(),
+            language: "ja".into(),
+            custom_base_url: " https://api.example.com/v1/audio/transcriptions ".into(),
+            custom_model: " whisper-1 ".into(),
+        };
+        save_settings_to(&path, &saved).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.provider, "groq");
+        assert_eq!(loaded.mode, "bilingual");
+        assert_eq!(loaded.scope, "full");
+        assert_eq!(loaded.language, "ja");
+        assert_eq!(loaded.custom_base_url, "https://api.example.com/v1/audio/transcriptions");
+        assert_eq!(loaded.custom_model, "whisper-1");
+
+        let invalid = AiSubtitleSettingsFile {
+            provider: "unknown".into(),
+            mode: "invalid".into(),
+            scope: "other".into(),
+            language: "  ".into(),
+            custom_base_url: "".into(),
+            custom_model: "".into(),
+        };
+        save_settings_to(&path, &invalid).unwrap();
+        assert_eq!(load_settings_from(&path), AiSubtitleSettingsFile::default());
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn cached_subtitle_id_cannot_escape_directory() {

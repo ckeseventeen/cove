@@ -82,3 +82,17 @@ pub fn metadata_direct_http() -> &'static Client {
             .expect("failed to build metadata direct HTTP client")
     })
 }
+
+/// WebDAV HTTP client with 45s request timeout for PROPFIND and small sync file reads/writes.
+pub fn webdav_http() -> &'static Client {
+    static INSTANCE: OnceLock<Client> = OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        Client::builder()
+            .user_agent("Nimbus/0.2")
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(45))
+            .build()
+            .expect("failed to build WebDAV HTTP client")
+    })
+}
+

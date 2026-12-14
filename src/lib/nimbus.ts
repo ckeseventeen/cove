@@ -110,6 +110,8 @@ export type PlayerStatus = {
   duration: number;
   speed: number;
   volume: number;
+  subDelay: number;
+  subScale: number;
   tracks: PlayerTrack[];
 };
 export type MusicMetadata = { title: string; artist: string; album: string; artworkUrl?: string; lyrics?: string; syncedLyrics?: string };
@@ -575,15 +577,75 @@ export type AiSubtitleConfig = {
 
 export type SubtitleProgress = { fileId: string; stage: string; percent: number; message: string };
 export type SubtitleResult = { fileId: string; srtPath: string; segmentCount: number; applied: boolean };
+export type AiSubtitleSettings = {
+  provider: AiSubtitleConfig["provider"];
+  mode: AiSubtitleConfig["mode"];
+  scope: AiSubtitleConfig["scope"];
+  language: string;
+  customBaseUrl: string;
+  customModel: string;
+  savedKeys: Record<string, boolean>;
+};
+export type AiSubtitleSettingsPatch = {
+  provider?: AiSubtitleConfig["provider"];
+  mode?: AiSubtitleConfig["mode"];
+  scope?: AiSubtitleConfig["scope"];
+  language?: string;
+  customBaseUrl?: string;
+  customModel?: string;
+  apiKeys?: Record<string, string>;
+};
 
 export async function generateAiSubtitles(fileId: string, config: AiSubtitleConfig): Promise<SubtitleResult> {
   if (isTauri()) return invoke<SubtitleResult>("ai_subtitles_generate", { fileId, config });
   appOnly();
 }
 
+export async function cancelAiSubtitles(fileId: string): Promise<boolean> {
+  if (isTauri()) return invoke<boolean>("ai_subtitles_cancel", { fileId });
+  return false;
+}
+
+export async function deleteAiSubtitles(fileId: string): Promise<boolean> {
+  if (isTauri()) return invoke<boolean>("ai_subtitles_delete", { fileId });
+  return false;
+}
+
+export async function getAiSubtitleStatus(fileId: string): Promise<SubtitleProgress | null> {
+  if (isTauri()) return invoke<SubtitleProgress | null>("ai_subtitles_status", { fileId });
+  return null;
+}
+
+export function onAiSubtitlesProgress(callback: (progress: SubtitleProgress) => void) {
+  return listenNative<SubtitleProgress>("ai-subtitles-progress", callback);
+}
+
+export async function getAiSubtitleSettings(): Promise<AiSubtitleSettings> {
+  if (isTauri()) return invoke<AiSubtitleSettings>("ai_subtitle_settings_get");
+  return {
+    provider: "siliconflow",
+    mode: "translate_zh",
+    scope: "preview",
+    language: "auto",
+    customBaseUrl: "",
+    customModel: "",
+    savedKeys: {},
+  };
+}
+
+export async function saveAiSubtitleSettings(patch: AiSubtitleSettingsPatch): Promise<AiSubtitleSettings> {
+  if (isTauri()) return invoke<AiSubtitleSettings>("ai_subtitle_settings_save", { patch });
+  appOnly("密钥只保存在系统钥匙串中");
+}
+
 export async function getCachedAiSubtitles(fileId: string): Promise<string | null> {
   if (isTauri()) return invoke<string | null>("ai_subtitles_cached", { fileId });
   return null;
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauri()) return invoke<void>("open_external_url", { url });
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 
 export async function openNativePath(path: string): Promise<void> {
@@ -802,6 +864,8 @@ function createDemoPlayer() {
     duration: 0,
     speed: 1,
     volume: 70,
+    subDelay: 0,
+    subScale: 1,
     tracks: [],
   };
   let status: PlayerStatus = { ...idle };
@@ -849,6 +913,8 @@ function createDemoPlayer() {
       if (action === "seek_absolute") status.position = Math.max(0, value ?? 0);
       if (action === "volume") status.volume = Math.max(0, Math.min(100, value ?? 100));
       if (action === "speed") status.speed = value ?? 1;
+      if (action === "sub_delay") status.subDelay = Math.max(-60, Math.min(60, value ?? 0));
+      if (action === "sub_scale") status.subScale = Math.max(0.5, Math.min(2.5, value ?? 1));
       if (action.startsWith("seek")) {
         status.position = Math.min(status.position, status.duration);
         status.eofReached = status.position >= status.duration;
@@ -873,6 +939,8 @@ function createDemoPlayer() {
 
 const demoPlayer = createDemoPlayer();
 
+export type SyncDevice = { id?: string; name: string; syncedAt: number };
+
 /** Sync between computers (sync.rs): where the shared folder is and how the last round went. */
 export type SyncStatus = {
   /** The account holding the sync folder; null when sync is off. */
@@ -882,7 +950,7 @@ export type SyncStatus = {
   lastSyncAt: number | null;
   lastError: string | null;
   /** The other computers whose files were in the folder last time. */
-  devices: { name: string; syncedAt: number }[];
+  devices: SyncDevice[];
   running: boolean;
 };
 

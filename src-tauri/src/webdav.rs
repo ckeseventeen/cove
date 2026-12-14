@@ -12,10 +12,6 @@ use crate::{
 };
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0"?><propfind xmlns="DAV:"><prop><resourcetype/><displayname/><getcontentlength/><getcontenttype/><getetag/></prop></propfind>"#;
-const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "flv", "wmv",
-];
-const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape"];
 
 #[derive(Default)]
 struct DavEntryBuilder {
@@ -121,12 +117,8 @@ pub(crate) fn locate_saved(base: &Url, saved: &str) -> Option<(Url, String)> {
     Some((url, path))
 }
 
-fn client() -> Result<Client> {
-    Ok(Client::builder()
-        .user_agent("Nimbus/0.1")
-        .connect_timeout(std::time::Duration::from_secs(12))
-        .timeout(std::time::Duration::from_secs(45))
-        .build()?)
+fn client() -> &'static Client {
+    crate::http_client::webdav_http()
 }
 
 async fn propfind(
@@ -226,9 +218,7 @@ fn parse_entries(xml: &str, request_url: &Url) -> Result<Vec<DavEntry>> {
                             {
                                 let fallback_name = url
                                     .path_segments()
-                                    .and_then(|segments| {
-                                        segments.filter(|part| !part.is_empty()).next_back()
-                                    })
+                                    .and_then(|mut segments| segments.rfind(|part| !part.is_empty()))
                                     .map(decoded)
                                     .unwrap_or_else(|| "未命名".to_string());
                                 entries.push(DavEntry {
@@ -262,19 +252,14 @@ fn parse_entries(xml: &str, request_url: &Url) -> Result<Vec<DavEntry>> {
     Ok(entries)
 }
 
-fn is_video(url: &Url) -> bool {
-    url.path().rsplit_once('.').is_some_and(|(_, extension)| {
-        VIDEO_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-    })
-}
-
 pub async fn validate_connection(endpoint: &str, username: &str, password: &str) -> Result<()> {
     let url = validated_url(endpoint)?;
-    propfind(&client()?, url, "0", username, password).await?;
+    propfind(client(), url, "0", username, password).await?;
     Ok(())
 }
 
 /// Scan the folder at `root`, a path below the account's address as Files shows it.
+#[allow(clippy::too_many_arguments)]
 pub async fn scan(
     account_id: &str,
     endpoint: &str,
@@ -286,7 +271,7 @@ pub async fn scan(
     kind: &str,
 ) -> Result<(Vec<MediaFile>, ScanResult)> {
     let base = validated_url(endpoint)?;
-    let http = client()?;
+    let http = client();
     let mut queue = VecDeque::from([(folder_url(&base, root)?, 0_usize)]);
     let mut visited = HashSet::new();
     let mut files = Vec::new();
@@ -301,7 +286,7 @@ pub async fn scan(
         if !visited.insert(directory_key.clone()) {
             continue;
         }
-        let xml = propfind(&http, directory.clone(), "1", username, password).await?;
+        let xml = propfind(http, directory.clone(), "1", username, password).await?;
         for entry in parse_entries(&xml, &directory)? {
             let Some(path) = relative_path(&base, &entry.url) else {
                 continue;
@@ -321,14 +306,8 @@ pub async fn scan(
                 }
             } else {
                 discovered_files += 1;
-                if is_video(&entry.url) && kind == "movie"
-                    || kind == "music"
-                        && entry.url.path().rsplit_once('.').is_some_and(|(_, ext)| {
-                            AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-                        })
-                    || kind == "document" && crate::media_types::is_document(entry.url.path())
-                    || kind == "course" && (is_video(&entry.url) || crate::media_types::is_document(entry.url.path()))
-                {
+                let file_name = path.rsplit('/').next().unwrap_or(&entry.display_name);
+                if crate::media_types::matches_kind(file_name, kind) {
                     files.push(MediaFile {
                         id: Uuid::new_v4().to_string(),
                         account_id: account_id.to_string(),
@@ -377,7 +356,7 @@ mod tests {
         assert!(entries[1].is_directory);
         assert_eq!(entries[2].display_name, "Movie.mkv");
         assert_eq!(entries[2].size, 1024);
-        assert!(is_video(&entries[2].url));
+        assert!(crate::media_types::is_video(entries[2].url.path()));
     }
 }
 
@@ -392,7 +371,7 @@ pub async fn browse(
     let base = validated_url(endpoint)?;
     let target = folder_url(&base, path)?;
     let current = relative_path(&base, &target);
-    let xml = propfind(&client()?, target.clone(), "1", username, password).await?;
+    let xml = propfind(client(), target.clone(), "1", username, password).await?;
     Ok(parse_entries(&xml, &target)?
         .into_iter()
         .filter_map(|entry| {
@@ -411,6 +390,9 @@ pub async fn browse(
 
 /// The address of file `name` in folder `path` below the account's address.
 fn file_url(base: &Url, path: &str, name: &str) -> Result<Url> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
+        return Err(NimbusError::Validation("文件名无效".into()));
+    }
     let mut url = folder_url(base, path)?;
     url.path_segments_mut()
         .map_err(|_| NimbusError::Validation("目录不属于这个 WebDAV 来源".into()))?
@@ -429,7 +411,7 @@ fn check_auth(status: StatusCode) -> Result<()> {
 /// Creates folder `path` (below the account's address) and the folders above it that are missing.
 pub async fn make_folder(endpoint: &str, path: &str, username: &str, password: &str) -> Result<()> {
     let base = validated_url(endpoint)?;
-    let http = client()?;
+    let http = client();
     let mut current = String::new();
     for segment in path.split('/').filter(|part| !part.is_empty()) {
         current = format!("{current}/{segment}");
@@ -450,7 +432,7 @@ pub async fn make_folder(endpoint: &str, path: &str, username: &str, password: &
 /// The contents of file `name` in folder `path`.
 pub async fn read_file(endpoint: &str, path: &str, name: &str, username: &str, password: &str) -> Result<Vec<u8>> {
     let url = file_url(&validated_url(endpoint)?, path, name)?;
-    let response = client()?.get(url).basic_auth(username, Some(password)).send().await?;
+    let response = client().get(url).basic_auth(username, Some(password)).send().await?;
     check_auth(response.status())?;
     if !response.status().is_success() {
         return Err(NimbusError::Validation(format!("WebDAV 读取文件失败：HTTP {}", response.status())));
@@ -468,7 +450,7 @@ pub async fn write_file(
     password: &str,
 ) -> Result<()> {
     let url = file_url(&validated_url(endpoint)?, path, name)?;
-    let response = client()?.put(url).basic_auth(username, Some(password)).body(contents).send().await?;
+    let response = client().put(url).basic_auth(username, Some(password)).body(contents).send().await?;
     check_auth(response.status())?;
     if !response.status().is_success() {
         return Err(NimbusError::Validation(format!("WebDAV 写入文件失败：HTTP {}", response.status())));
@@ -581,6 +563,19 @@ mod path_tests {
         let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/%E7%B9%81%E8%8A%B1%20%E7%AC%AC01%E9%9B%86.mkv</d:href></d:response></d:multistatus>"#;
         let entries = parse_entries(xml, &Url::parse("https://example.com/dav/").unwrap()).unwrap();
         assert_eq!(entries[0].display_name, "繁花 第01集.mkv");
+    }
+
+    #[test]
+    fn file_url_rejects_traversal_and_separators() {
+        let base = validated_url("https://nas.example.com/dav").unwrap();
+        assert!(file_url(&base, "/电影", "a.srt").is_ok());
+        assert!(file_url(&base, "/电影", "").is_err());
+        assert!(file_url(&base, "/电影", ".").is_err());
+        assert!(file_url(&base, "/电影", "..").is_err());
+        assert!(file_url(&base, "/电影", "../secret").is_err());
+        assert!(file_url(&base, "/电影", "a/b").is_err());
+        assert!(file_url(&base, "/电影", r"a\b").is_err());
+        assert!(file_url(&base, "/电影", "a\0b").is_err());
     }
 
     /// A Nextcloud-style server below `/remote.php/dav/files/me/` that leaves out displayname and

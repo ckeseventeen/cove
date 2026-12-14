@@ -142,7 +142,7 @@ async fn download(request: reqwest::RequestBuilder, target: &Path) -> Result<()>
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let temporary = target.with_extension("cove-download");
+    let temporary = target.with_extension(format!("{}.cove-download", uuid::Uuid::new_v4().simple()));
     let mut output = tokio::fs::File::create(&temporary).await?;
     let result = async {
         while let Some(chunk) = response.chunk().await? {
@@ -163,15 +163,58 @@ async fn download(request: reqwest::RequestBuilder, target: &Path) -> Result<()>
 
 /// Kinds of downloaded copy, each in its own cache folder.
 const CACHE_BUCKETS: &[&str] = &["documents", "subtitles"];
+const MAX_BUCKET_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 
-/// Where downloaded copies of one account's documents (or subtitles) are kept.
-fn cache_dir(app: &AppHandle, bucket: &str, account_id: &str) -> Result<PathBuf> {
+fn cache_bucket_root(app: &AppHandle, bucket: &str) -> Result<PathBuf> {
     Ok(app
         .path()
         .app_cache_dir()
         .map_err(|error| NimbusError::Internal(error.to_string()))?
-        .join(bucket)
-        .join(format!("{:x}", md5::compute(account_id))))
+        .join(bucket))
+}
+
+/// Where downloaded copies of one account's documents (or subtitles) are kept.
+fn cache_dir(app: &AppHandle, bucket: &str, account_id: &str) -> Result<PathBuf> {
+    Ok(cache_bucket_root(app, bucket)?.join(format!("{:x}", md5::compute(account_id))))
+}
+
+fn collect_cached_files(dir: &Path, out: &mut Vec<(std::time::SystemTime, u64, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_cached_files(&path, out);
+        } else if meta.is_file() {
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            out.push((modified, meta.len(), path));
+        }
+    }
+}
+
+fn prune_cache_bucket(root: &Path, max_bytes: u64, keep: Option<&Path>) {
+    let mut files = Vec::new();
+    collect_cached_files(root, &mut files);
+    let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, size, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if keep == Some(path.as_path()) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
 }
 
 /// Delete the downloaded copies of a removed account's documents.
@@ -184,6 +227,7 @@ pub(crate) async fn remove_cached_copies(app: &AppHandle, account_id: &str) {
 }
 
 /// A local copy of a file: the file itself on this Mac, otherwise a download cached in `bucket`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn local_copy(
     app: &AppHandle,
     state: &AppState,
@@ -228,7 +272,7 @@ pub(crate) async fn local_copy(
                 .parse::<u64>()
                 .map_err(|_| NimbusError::Validation("百度文件缺少文件标识".into()))?;
             tokio::fs::create_dir_all(&cache).await?;
-            crate::direct::download_baidu_entry(&token, path, Some(fs_id), false, target.clone())
+            crate::direct::download_baidu_entry(token.as_str(), path, Some(fs_id), false, target.clone())
                 .await?;
         }
         "webdav" => {
@@ -239,7 +283,7 @@ pub(crate) async fn local_copy(
             }
             let request = crate::http_client::transfer_http()
                 .get(url)
-                .basic_auth(stored.account.username.as_deref().unwrap_or_default(), Some(&token));
+                .basic_auth(stored.account.username.as_deref().unwrap_or_default(), Some(token.as_str()));
             download(request, &target).await?;
         }
         "google_drive" | "onedrive" => {
@@ -256,10 +300,17 @@ pub(crate) async fn local_copy(
             {
                 return Err(NimbusError::Validation("文件地址无效".into()));
             }
-            download(crate::http_client::transfer_http().get(parsed).bearer_auth(&token), &target)
+            download(crate::http_client::transfer_http().get(parsed).bearer_auth(token.as_str()), &target)
                 .await?;
         }
         _ => return Err(NimbusError::Validation("这个存储位置暂不支持下载文件".into())),
+    }
+    if let Ok(bucket_root) = cache_bucket_root(app, bucket) {
+        let keep = target.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            prune_cache_bucket(&bucket_root, MAX_BUCKET_CACHE_BYTES, Some(&keep));
+        })
+        .await;
     }
     Ok(target)
 }
@@ -348,5 +399,22 @@ mod tests {
     #[test]
     fn library_and_browser_share_one_memory_key() {
         assert_eq!(document_key("local", "/Books/a.pdf"), "local:/Books/a.pdf");
+    }
+
+    #[test]
+    fn cache_bucket_prunes_oldest_files_above_limit() {
+        let root = std::env::temp_dir().join(format!("cove-doc-cache-{}", uuid::Uuid::new_v4()));
+        let sub = root.join("acc1");
+        std::fs::create_dir_all(&sub).unwrap();
+        let old_file = sub.join("old.pdf");
+        let new_file = sub.join("new.pdf");
+        std::fs::write(&old_file, vec![b'a'; 100]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&new_file, vec![b'b'; 100]).unwrap();
+
+        prune_cache_bucket(&root, 120, Some(&new_file));
+        assert!(!old_file.exists());
+        assert!(new_file.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

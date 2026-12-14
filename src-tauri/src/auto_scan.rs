@@ -27,6 +27,7 @@ const STARTUP_DELAY: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(10 * 60);
 /// File changes settle (a copy in progress, a batch of renames) before a local folder is rescanned.
 const SETTLE: Duration = Duration::from_secs(5);
+const MAX_SETTLE: Duration = Duration::from_secs(30);
 
 static SCANNING: LazyLock<parking_lot::Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 static FAILED_AT: LazyLock<parking_lot::Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
@@ -140,13 +141,18 @@ pub fn start(app: AppHandle) {
     *CHANGED.lock() = Some(sender);
     watch_local_sources(&app);
 
-    // Local folders that changed: wait for the changes to settle, then rescan each once.
+    // Local folders that changed: wait for the changes to settle (bounded by MAX_SETTLE), then rescan each once.
     let changed_app = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(first) = receiver.recv().await {
             let mut pending = HashSet::from([first]);
+            let started = std::time::Instant::now();
             loop {
-                match tokio::time::timeout(SETTLE, receiver.recv()).await {
+                let remaining = MAX_SETTLE.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(SETTLE.min(remaining), receiver.recv()).await {
                     Ok(Some(source_id)) => {
                         pending.insert(source_id);
                     }
@@ -201,8 +207,8 @@ pub(crate) fn watch_local_sources(app: &AppHandle) {
     }
     let mut watcher_slot = WATCHER.lock();
     *watcher_slot = None;
-    *WATCHED.lock() = wanted.clone();
     if wanted.is_empty() {
+        *WATCHED.lock() = Vec::new();
         return;
     }
     let roots = wanted.clone();
@@ -225,13 +231,18 @@ pub(crate) fn watch_local_sources(app: &AppHandle) {
         }
     });
     let Ok(mut watcher) = watcher else {
+        *WATCHED.lock() = Vec::new();
         return;
     };
-    for (root, _) in &wanted {
+    let mut watched_ok = Vec::new();
+    for (root, source_id) in &wanted {
         if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
             eprintln!("Cove: cannot watch {}: {error}", root.display());
+        } else {
+            watched_ok.push((root.clone(), source_id.clone()));
         }
     }
+    *WATCHED.lock() = watched_ok;
     *watcher_slot = Some(watcher);
 }
 

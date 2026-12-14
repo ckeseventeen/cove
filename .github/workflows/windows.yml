@@ -48,6 +48,10 @@ jobs:
       # on Windows, does not.
       - run: npm test
 
+      - run: npm run build
+
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - run: npm run tauri build -- --bundles nsis
 
       - uses: actions/upload-artifact@v4
@@ -72,7 +76,3 @@ jobs:
             gh release create $env:GITHUB_REF_NAME $installer --title "Cove $env:GITHUB_REF_NAME" --generate-notes
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # After the upload, so a test that fails only on Windows shows in the run without holding
-      # back the installer.
-      - run: cargo test --manifest-path src-tauri/Cargo.toml

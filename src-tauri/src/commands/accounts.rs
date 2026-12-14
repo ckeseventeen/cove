@@ -1,14 +1,17 @@
 use super::super::*;
 
-pub(crate) fn save_account(
+pub(crate) async fn save_account(
     store: &Store,
     provider: &str,
     label: &str,
-    credential: &str,
+    credential: Zeroizing<String>,
 ) -> Result<Account> {
     let id = Uuid::new_v4().to_string();
     let secret_ref = format!("account:{id}");
-    secret_set(SERVICE, &secret_ref, credential)?;
+    let r = secret_ref.clone();
+    tokio::task::spawn_blocking(move || secret_set(SERVICE, &r, credential.as_str()))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))??;
     let account = Account {
         id,
         provider: provider.into(),
@@ -18,7 +21,8 @@ pub(crate) fn save_account(
         status: "ok".into(),
     };
     if let Err(error) = store.insert_account(&account, &secret_ref) {
-        secret_delete(SERVICE, &secret_ref);
+        let r = secret_ref;
+        let _ = tokio::task::spawn_blocking(move || secret_delete(SERVICE, &r)).await;
         return Err(error);
     }
     Ok(account)
@@ -40,23 +44,31 @@ pub(crate) async fn account_remove(
             "本地磁盘是系统存储源，不能删除".into(),
         ));
     }
+    let file_ids = state
+        .store
+        .list_account_file_ids(&account_id)
+        .unwrap_or_default();
     let stored = state.store.delete_account(&account_id)?;
     if stored.account.provider == "smb" {
         crate::smb::forget(&account_id);
     }
     crate::documents::remove_cached_copies(&app, &account_id).await;
     state.credentials.write().await.remove(&account_id);
+    credentials::forget_lock(&account_id);
     let secret_ref = stored.secret_ref;
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         secret_delete(SERVICE, &secret_ref);
-    });
+        crate::ai_subtitles::remove_for_files(&file_ids);
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))?;
     Ok(())
 }
 
 pub(crate) async fn account_token(
     account_id: &str,
     state: &AppState,
-) -> Result<(model::StoredAccount, String)> {
+) -> Result<(model::StoredAccount, Zeroizing<String>)> {
     credentials::get(&state.store, &state.credentials, account_id).await
 }
 
@@ -87,11 +99,11 @@ pub(crate) async fn browse_directory(state: &AppState, account_id: &str, path: &
             &stored.account.endpoint,
             path,
             stored.account.username.as_deref().unwrap_or_default(),
-            &token,
+            token.as_str(),
         )
         .await;
     }
-    direct::browse(&stored.account.provider, &token, path).await
+    direct::browse(&stored.account.provider, account_id, token.as_str(), path).await
 }
 
 #[tauri::command]
@@ -202,7 +214,7 @@ pub(crate) async fn baidu_oauth_connect(
         credentials::replace(&state.credentials, &stored, serialized).await?;
         return Ok(stored.account);
     }
-    let account = save_account(&state.store, "baidu", label, &serialized)?;
+    let account = save_account(&state.store, "baidu", label, serialized.clone()).await?;
     state
         .credentials
         .write()
@@ -258,7 +270,7 @@ pub(crate) async fn oauth_connect(
         credentials::replace(&state.credentials, &stored, serialized).await?;
         return Ok(stored.account);
     }
-    let account = save_account(&state.store, &provider, label, &serialized)?;
+    let account = save_account(&state.store, &provider, label, serialized.clone()).await?;
     state.credentials.write().await.insert(account.id.clone(), serialized);
     Ok(account)
 }
@@ -436,7 +448,11 @@ pub(crate) async fn account_add(
 
     if input.provider == "webdav" || input.provider == "smb" {
         let secret_ref = format!("account:{id}");
-        secret_set(SERVICE, &secret_ref, &password)?;
+        let r = secret_ref.clone();
+        let p = password.clone();
+        tokio::task::spawn_blocking(move || secret_set(SERVICE, &r, p.as_str()))
+            .await
+            .map_err(|error| NimbusError::Internal(error.to_string()))??;
         let account = Account {
             id,
             provider: input.provider.clone(),
@@ -447,7 +463,8 @@ pub(crate) async fn account_add(
             status: "ok".into(),
         };
         if let Err(error) = state.store.insert_account(&account, &secret_ref) {
-            secret_delete(SERVICE, &secret_ref);
+            let r = secret_ref;
+            let _ = tokio::task::spawn_blocking(move || secret_delete(SERVICE, &r)).await;
             return Err(error);
         }
         state
@@ -457,7 +474,7 @@ pub(crate) async fn account_add(
             .insert(account.id.clone(), password.clone());
         Ok(account)
     } else {
-        let account = save_account(&state.store, &input.provider, label, &password)?;
+        let account = save_account(&state.store, &input.provider, label, password.clone()).await?;
         state
             .credentials
             .write()

@@ -23,11 +23,91 @@ mod native;
 #[cfg(windows)]
 #[path = "player_windows.rs"]
 mod native;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod native {
+    use std::{
+        os::unix::net::UnixStream,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
 
-pub use native::{attach_controls_window, detach_controls_window, is_floating, set_floating};
+    use tauri::WebviewWindow;
+
+    use crate::error::{NimbusError, Result};
+
+    pub type IpcStream = UnixStream;
+
+    pub fn runtime_dir() -> PathBuf {
+        let dir = std::env::temp_dir();
+        if dir.as_os_str().len() < 72 {
+            dir
+        } else {
+            PathBuf::from("/tmp")
+        }
+    }
+
+    pub fn ipc_path() -> PathBuf {
+        runtime_dir().join(format!("cove-mpv-{}.sock", std::process::id()))
+    }
+
+    pub fn ipc_connect(path: &Path) -> Result<IpcStream> {
+        let stream = UnixStream::connect(path)
+            .map_err(|_| NimbusError::Validation("播放器尚未启动".into()))?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        Ok(stream)
+    }
+
+    pub fn window_handle(_window: &WebviewWindow) -> Result<usize> {
+        Err(NimbusError::Validation("当前平台暂不支持内置视频播放".into()))
+    }
+
+    pub fn view_create(_window: usize) -> std::result::Result<usize, String> {
+        Err("当前平台暂不支持内置视频播放".to_owned())
+    }
+
+    pub fn view_clear(_view: usize) {}
+    pub fn view_set_hidden(_view: usize, _hidden: bool) {}
+    pub fn view_set_controls_height(_view: usize, _height: f64) {}
+    pub fn view_layout(_view: usize) {}
+
+    pub fn create_player(_view: usize, _ipc: &Path, _log_path: &Path) -> Result<usize> {
+        Err(NimbusError::Validation("当前平台暂不支持内置视频播放".into()))
+    }
+
+    pub fn destroy_player(_handle: usize, _view: Option<usize>) {}
+
+    pub fn is_available() -> bool {
+        false
+    }
+
+    pub fn is_floating() -> bool {
+        false
+    }
+
+    pub fn set_floating(
+        _parent: &WebviewWindow,
+        _child: Option<&WebviewWindow>,
+        _floating: bool,
+        _aspect: f64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub fn attach_controls_window(_parent: &WebviewWindow, _child: &WebviewWindow) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn detach_controls_window(_child: &WebviewWindow) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub use native::{attach_controls_window, detach_controls_window, is_available, is_floating, set_floating};
 use native::{ipc_connect, runtime_dir, IpcStream};
 
 /// mpv's settings on every system; each adds where it draws, its control channel and its log.
+#[cfg(any(target_os = "macos", windows))]
 const MPV_OPTIONS: &[(&str, &str)] = &[
     ("config", "no"),
     ("terminal", "no"),
@@ -65,6 +145,7 @@ fn cancelled() -> NimbusError {
 #[derive(Debug, PartialEq)]
 enum MediaWait {
     Ready,
+    Failed,
     Cancelled,
     TimedOut,
 }
@@ -103,6 +184,8 @@ pub struct PlayerStatus {
     pub duration: f64,
     pub speed: f64,
     pub volume: f64,
+    pub sub_delay: f64,
+    pub sub_scale: f64,
     pub tracks: Vec<PlayerTrack>,
 }
 
@@ -161,6 +244,28 @@ impl PlayerController {
         Ok(true)
     }
 
+    pub async fn remove_subtitle_by_path(&self, file_id: &str, path: &str) -> Result<bool> {
+        let _permit = self.gate.lock().await;
+        if self.current_file_id().as_deref() != Some(file_id) {
+            return Ok(false);
+        }
+        let socket = self.socket_path.clone();
+        let path = path.to_owned();
+        let removed = tokio::task::spawn_blocking(move || -> bool {
+            let tracks = query(&socket, "track-list").unwrap_or_default();
+            let mut removed = false;
+            for id in subtitle_tracks_from(&tracks, &path) {
+                if send(&socket, json!(["sub-remove", id])).is_ok() {
+                    removed = true;
+                }
+            }
+            removed
+        })
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?;
+        Ok(removed)
+    }
+
     /// Add subtitle files found beside the video: `(path, title, language)`, best first. The best one
     /// is turned on only when no subtitle is on yet, so an embedded or AI track the viewer has stays.
     pub async fn add_external_subtitles(&self, file_id: &str, tracks: &[(String, String, &'static str)]) -> Result<bool> {
@@ -194,6 +299,7 @@ impl PlayerController {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         &self,
         window: WebviewWindow,
@@ -224,6 +330,7 @@ impl PlayerController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn load(
         &self,
         window: WebviewWindow,
@@ -268,6 +375,12 @@ impl PlayerController {
             send(&socket, json!(["loadfile", &url, "replace"]))?;
             match wait_for_media(&socket, &url, &active_generation, generation) {
                 MediaWait::Ready => {}
+                MediaWait::Failed => {
+                    let _ = send(&socket, json!(["stop"]));
+                    return Err(NimbusError::Validation(
+                        "无法加载该媒体文件，请检查文件或网络后重试".into(),
+                    ));
+                }
                 MediaWait::Cancelled => {
                     let _ = send(&socket, json!(["stop"]));
                     return Err(cancelled());
@@ -345,8 +458,14 @@ impl PlayerController {
         }
     }
 
-    /// Remove the IPC socket when the app exits so stale sockets do not accumulate.
+    /// Tear down libmpv and remove the IPC socket when the app exits so resources do not leak.
     pub fn cleanup(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let handle = self.native_handle.lock().take();
+        let view = self.native_view.lock().take();
+        if let Some(handle) = handle {
+            native::destroy_player(handle, view);
+        }
         let _ = fs::remove_file(&self.socket_path);
     }
 
@@ -386,6 +505,16 @@ impl PlayerController {
                     json!(["set_property", "sid", value.unwrap() as i64])
                 }
             }
+            "sub_delay" => json!([
+                "set_property",
+                "sub-delay",
+                value.unwrap_or(0.0).clamp(-60.0, 60.0)
+            ]),
+            "sub_scale" => json!([
+                "set_property",
+                "sub-scale",
+                value.unwrap_or(1.0).clamp(0.5, 2.5)
+            ]),
             "audio" => json!(["set_property", "aid", value.unwrap_or(-1.0) as i64]),
             "stop" => json!(["stop"]),
             _ => return Err(NimbusError::Validation("不支持的播放器命令".into())),
@@ -454,10 +583,16 @@ fn wait_for_socket(path: &Path) -> Result<()> {
 }
 
 fn wait_for_media(path: &Path, expected: &str, generation: &AtomicU64, current: u64) -> MediaWait {
-    let deadline = Instant::now() + Duration::from_secs(75);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(75);
+    let mut seen_active = false;
     while Instant::now() < deadline {
         if generation.load(Ordering::SeqCst) != current {
             return MediaWait::Cancelled;
+        }
+        let idle = query(path, "idle-active").ok().and_then(|v| v.as_bool());
+        if idle == Some(false) {
+            seen_active = true;
         }
         if query(path, "path")
             .ok()
@@ -471,6 +606,11 @@ fn wait_for_media(path: &Path, expected: &str, generation: &AtomicU64, current: 
                 > 0.0
         {
             return MediaWait::Ready;
+        }
+        if idle == Some(true)
+            && (seen_active || started.elapsed() >= Duration::from_millis(500))
+        {
+            return MediaWait::Failed;
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -583,6 +723,8 @@ fn empty_status() -> PlayerStatus {
         duration: 0.0,
         speed: 1.0,
         volume: 100.0,
+        sub_delay: 0.0,
+        sub_scale: 1.0,
         tracks: Vec::new(),
     }
 }
@@ -595,6 +737,8 @@ fn read_status(path: &Path) -> Result<PlayerStatus> {
         "duration",
         "speed",
         "volume",
+        "sub-delay",
+        "sub-scale",
     ];
     let mut stream = connect(path)?;
     for (index, property) in properties.iter().enumerate() {
@@ -664,6 +808,8 @@ fn read_status(path: &Path) -> Result<PlayerStatus> {
         duration: get("duration").as_f64().unwrap_or_default(),
         speed: get("speed").as_f64().unwrap_or(1.0),
         volume: get("volume").as_f64().unwrap_or(100.0),
+        sub_delay: get("sub-delay").as_f64().unwrap_or(0.0),
+        sub_scale: get("sub-scale").as_f64().unwrap_or(1.0),
         tracks,
     })
 }
