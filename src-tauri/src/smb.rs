@@ -289,13 +289,21 @@ mod mount {
 
     /// The share's network path, signing in first when needed.
     pub async fn ensure_mounted(state: &AppState, account_id: &str) -> Result<PathBuf> {
-        if let Some(root) = CONNECTED.lock().as_ref().and_then(|connected| connected.get(account_id).cloned()) {
+        let cached = CONNECTED
+            .lock()
+            .as_ref()
+            .and_then(|connected| connected.get(account_id).cloned());
+        if let Some(root) = cached {
             if reachable(&root).await {
                 return Ok(root);
             }
         }
         let _guard = MOUNTING.lock().await;
-        if let Some(root) = CONNECTED.lock().as_ref().and_then(|connected| connected.get(account_id).cloned()) {
+        let cached = CONNECTED
+            .lock()
+            .as_ref()
+            .and_then(|connected| connected.get(account_id).cloned());
+        if let Some(root) = cached {
             if reachable(&root).await {
                 return Ok(root);
             }
