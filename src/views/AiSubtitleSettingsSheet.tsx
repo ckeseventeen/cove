@@ -106,8 +106,8 @@ export function AiSubtitleSettingsSheet({ onClose, onSaved }: Props) {
         </div>
         <div className="sheet-body">
           <div className="form-grid">
-            <label>默认服务</label>
-            <div className="form-inline">
+            <label className="top">默认服务</label>
+            <div className="form-stack">
               <Segmented<AiProvider>
                 ariaLabel="默认服务"
                 value={provider}
@@ -193,40 +193,42 @@ export function AiSubtitleSettingsSheet({ onClose, onSaved }: Props) {
                       <span>{item.label}</span>
                       <span className={`status-dot ${isSaved && !isCleared ? "ok" : "off"}`} />
                     </label>
-                    <div className="ai-key-field">
-                      <input
-                        id={`ai-key-${item.value}`}
-                        className="field"
-                        type="password"
-                        value={draft}
-                        placeholder={placeholder}
-                        autoComplete="off"
-                        onChange={(event) => {
-                          const value = event.target.value;
-                          setKeyInputs((prev) => ({ ...prev, [item.value]: value }));
-                          if (value) {
-                            setClearedKeys((prev) => ({ ...prev, [item.value]: false }));
-                          }
-                        }}
-                      />
-                      {isSaved && !isCleared && !draft && (
-                        <button
-                          type="button"
-                          className="btn"
-                          title={`清除 ${item.label} 密钥`}
-                          onClick={() => setClearedKeys((prev) => ({ ...prev, [item.value]: true }))}
-                        >
-                          <Trash2 size={13} />
-                          清除
-                        </button>
-                      )}
+                    <div className="ai-key-col">
+                      <div className="ai-key-field">
+                        <input
+                          id={`ai-key-${item.value}`}
+                          className="field"
+                          type="password"
+                          value={draft}
+                          placeholder={placeholder}
+                          autoComplete="off"
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            setKeyInputs((prev) => ({ ...prev, [item.value]: value }));
+                            if (value) {
+                              setClearedKeys((prev) => ({ ...prev, [item.value]: false }));
+                            }
+                          }}
+                        />
+                        {isSaved && !isCleared && !draft && (
+                          <button
+                            type="button"
+                            className="btn"
+                            title={`清除 ${item.label} 密钥`}
+                            onClick={() => setClearedKeys((prev) => ({ ...prev, [item.value]: true }))}
+                          >
+                            <Trash2 size={13} />
+                            清除
+                          </button>
+                        )}
+                      </div>
                       {item.keyUrl && (
                         <button
                           type="button"
                           className="form-link"
                           onClick={() => void openExternalUrl(item.keyUrl!)}
                         >
-                          获取密钥 <ExternalLink size={11} />
+                          获取 {item.label} 密钥 <ExternalLink size={11} />
                         </button>
                       )}
                     </div>

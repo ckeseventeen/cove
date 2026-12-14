@@ -920,6 +920,12 @@
   gap: 6px;
   font-size: var(--text-callout);
 }
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
 .ai-key-list {
   margin-top: 16px;
   padding-top: 14px;
@@ -943,19 +949,31 @@
 .ai-key-row-wrap > label {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  color: var(--label);
+  text-align: right;
+  align-self: start;
+  padding-top: 6px;
+}
+.ai-key-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
 }
 .ai-key-field {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  width: 100%;
 }
 .ai-key-field .field {
   flex: 1;
-  min-width: 180px;
+  min-width: 0;
 }
-.ai-key-field .form-link {
+.ai-key-col .form-link {
   margin-top: 0;
 }
 

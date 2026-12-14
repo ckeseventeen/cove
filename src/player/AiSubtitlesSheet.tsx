@@ -175,7 +175,7 @@ export function AiSubtitlesSheet({
             />
             <span className="secondary form-hint">{selected.hint}</span>
           </div>
-          <label htmlFor="ai-key">API 密钥</label>
+          <label className="top" htmlFor="ai-key">API 密钥</label>
           <div>
             <input
               id="ai-key"
