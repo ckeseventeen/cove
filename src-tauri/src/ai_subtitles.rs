@@ -143,13 +143,14 @@ const UPLOAD_LIMIT: u64 = 25 * 1024 * 1024;
 #[cfg(test)]
 const MIN_CHUNK_SECONDS: f64 = 1.0;
 const TRANSLATION_BATCH: usize = 30;
-/// Streaming subtitle windows: short first window for fast time-to-first-subtitle,
+/// Streaming subtitle windows: short 30s first window for fast time-to-first-subtitle,
 /// followed by 2-minute rolling windows that hot-reload into mpv as playback continues.
-const STREAM_FIRST_WINDOW_SEC: f64 = 60.0;
+const STREAM_FIRST_WINDOW_SEC: f64 = 30.0;
 const STREAM_WINDOW_SEC: f64 = 120.0;
 const STREAM_PREVIEW_LIMIT_SEC: f64 = 300.0;
-const VAD_FLUSH_EVERY: usize = 4;
+const VAD_CONCURRENCY: usize = 4;
 
+#[derive(Clone)]
 struct Service {
     transcription: String,
     model: String,
@@ -521,10 +522,10 @@ fn chunk_segments(response: &Value, offset: f64) -> Result<Vec<SubtitleSegment>>
 const VAD_SAMPLE_RATE: u32 = 16_000;
 const VAD_BYTES_PER_SEC: usize = (VAD_SAMPLE_RATE as usize) * 2; // 16-bit mono PCM
 const VAD_MIN_SPEECH_SEC: f64 = 0.25;
-const VAD_MERGE_GAP_SEC: f64 = 0.40;
-const VAD_MERGE_MAX_SEC: f64 = 12.0;
-const VAD_SPLIT_TRIGGER_SEC: f64 = 15.0;
-const VAD_SPLIT_TARGET_SEC: f64 = 12.0;
+const VAD_MERGE_GAP_SEC: f64 = 0.80;
+const VAD_MERGE_MAX_SEC: f64 = 15.0;
+const VAD_SPLIT_TRIGGER_SEC: f64 = 20.0;
+const VAD_SPLIT_TARGET_SEC: f64 = 15.0;
 const VAD_PAD_SEC: f64 = 0.10;
 
 /// Parse ffmpeg `silencedetect` log lines into `(start, end)` silence intervals.
@@ -1634,7 +1635,7 @@ async fn generate_with_input(
                 "-ar",
                 "16000",
                 "-af",
-                "silencedetect=noise=-30dB:d=0.4",
+                "silencedetect=noise=-32dB:d=0.6",
                 "-f",
                 "s16le",
             ])
@@ -1683,17 +1684,10 @@ async fn generate_with_input(
                 let mut pcm_file = tokio::fs::File::open(&pcm_path)
                     .await
                     .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
-                let total_intervals = intervals.len();
-                let mut pending_batch: Vec<SubtitleSegment> = Vec::new();
 
-                for (idx, (seg_start, seg_end)) in intervals.into_iter().enumerate() {
-                    if *cancel_rx.borrow() {
-                        let _ = tokio::fs::remove_file(&pcm_path).await;
-                        return Err(cancel_error());
-                    }
-                    if auto_mode && state.player.current_file_id().as_deref() != Some(file_id) {
-                        break;
-                    }
+                // Slice all WAV clips in this window (a 2-minute window is <= 3.8 MB total PCM).
+                let mut clips: Vec<(f64, f64, Vec<u8>)> = Vec::with_capacity(intervals.len());
+                for (seg_start, seg_end) in intervals {
                     let start_sample = (seg_start * f64::from(VAD_SAMPLE_RATE)).floor().max(0.0) as u64;
                     let end_sample = (seg_end * f64::from(VAD_SAMPLE_RATE)).ceil().max(0.0) as u64;
                     let start_byte = (start_sample * 2).min(pcm_len);
@@ -1710,68 +1704,134 @@ async fn generate_with_input(
                         .read_exact(&mut pcm_buf)
                         .await
                         .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
-
                     let wav = pcm_bytes_to_wav(&pcm_buf, VAD_SAMPLE_RATE);
-                    if wav.len() as u64 > UPLOAD_LIMIT {
-                        continue;
-                    }
-                    let response = tokio::select! {
-                        biased;
-                        _ = wait_cancel(cancel_rx) => {
-                            let _ = tokio::fs::remove_file(&pcm_path).await;
-                            return Err(cancel_error());
-                        }
-                        res = transcribe(&client, service, config, wav, "audio.wav", "audio/wav") => res?,
-                    };
-                    if response.get("segments").and_then(Value::as_array).is_some() {
-                        pending_batch.extend(chunk_segments(&response, win_start + seg_start)?);
-                    } else if let Some(text) = response.get("text").and_then(Value::as_str) {
-                        pending_batch.extend(split_segment_sentences(
-                            win_start + seg_start,
-                            win_start + seg_end,
-                            text,
-                        ));
-                    }
-
-                    let should_flush = pending_batch.len() >= VAD_FLUSH_EVERY
-                        || idx + 1 == total_intervals;
-                    if should_flush && !pending_batch.is_empty() {
-                        if translate {
-                            let strict = all_segments.is_empty();
-                            translate_segments_in_place(
-                                &client,
-                                service,
-                                api_key,
-                                &mut pending_batch,
-                                cancel_rx,
-                                strict,
-                            )
-                            .await?;
-                        }
-                        all_segments.append(&mut pending_batch);
-                        let applied = flush_srt_to_player(
-                            file_id,
-                            &srt_path,
-                            &mut all_segments,
-                            &config.mode,
-                            state,
-                            app_handle,
-                            &mut first_attach,
-                        )
-                        .await?;
-                        applied_any |= applied;
-                        let sub_pct = (pct_base
-                            + (pct_span * (idx + 1) as u32 / total_intervals as u32))
-                            .min(96);
-                        emit_progress(
-                            "transcribing",
-                            sub_pct,
-                            &format!("已实时加载 {} 条字幕，边播边生成中…", all_segments.len()),
-                        );
+                    if wav.len() as u64 <= UPLOAD_LIMIT {
+                        clips.push((seg_start, seg_end, wav));
                     }
                 }
+                drop(pcm_file);
+                let _ = tokio::fs::remove_file(&pcm_path).await;
+
+                // Transcribe clips with bounded 4-way concurrency so a 2-minute window finishes in seconds.
+                let total_clips = clips.len().max(1);
+                let mut clip_iter = clips.into_iter();
+                let mut join_set: tokio::task::JoinSet<Result<Vec<SubtitleSegment>>> =
+                    tokio::task::JoinSet::new();
+                let mut window_segments: Vec<SubtitleSegment> = Vec::new();
+                let mut completed_clips = 0usize;
+
+                let spawn_clip =
+                    |set: &mut tokio::task::JoinSet<Result<Vec<SubtitleSegment>>>,
+                     seg_start: f64,
+                     seg_end: f64,
+                     wav: Vec<u8>| {
+                        let client_c = client.clone();
+                        let service_c = service.clone();
+                        let config_c = config.clone();
+                        set.spawn(async move {
+                            let response = transcribe(
+                                &client_c,
+                                &service_c,
+                                &config_c,
+                                wav,
+                                "audio.wav",
+                                "audio/wav",
+                            )
+                            .await?;
+                            if response.get("segments").and_then(Value::as_array).is_some() {
+                                chunk_segments(&response, win_start + seg_start)
+                            } else if let Some(text) = response.get("text").and_then(Value::as_str) {
+                                Ok(split_segment_sentences(
+                                    win_start + seg_start,
+                                    win_start + seg_end,
+                                    text,
+                                ))
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        });
+                    };
+
+                for _ in 0..VAD_CONCURRENCY {
+                    if let Some((seg_start, seg_end, wav)) = clip_iter.next() {
+                        spawn_clip(&mut join_set, seg_start, seg_end, wav);
+                    }
+                }
+
+                while !join_set.is_empty() {
+                    if auto_mode && state.player.current_file_id().as_deref() != Some(file_id) {
+                        join_set.abort_all();
+                        break;
+                    }
+                    let next_res = tokio::select! {
+                        biased;
+                        _ = wait_cancel(cancel_rx) => {
+                            join_set.abort_all();
+                            return Err(cancel_error());
+                        }
+                        res = join_set.join_next() => res,
+                    };
+                    let Some(joined) = next_res else {
+                        break;
+                    };
+                    let segs = joined
+                        .map_err(|e| NimbusError::Internal(format!("并发转写任务异常：{e}")))??;
+                    window_segments.extend(segs);
+                    completed_clips += 1;
+
+                    if let Some((seg_start, seg_end, wav)) = clip_iter.next() {
+                        spawn_clip(&mut join_set, seg_start, seg_end, wav);
+                    }
+
+                    let sub_pct = (pct_base
+                        + (pct_span * completed_clips as u32 / total_clips as u32))
+                        .min(96);
+                    emit_progress(
+                        "transcribing",
+                        sub_pct,
+                        &if all_segments.is_empty() {
+                            format!("正在并发识别首段语音（{completed_clips}/{total_clips}）…")
+                        } else {
+                            format!("已实时加载 {} 条字幕，边播边生成中…", all_segments.len())
+                        },
+                    );
+                }
+
+                if !window_segments.is_empty() {
+                    window_segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+                    if translate {
+                        let strict = all_segments.is_empty();
+                        translate_segments_in_place(
+                            &client,
+                            service,
+                            api_key,
+                            &mut window_segments,
+                            cancel_rx,
+                            strict,
+                        )
+                        .await?;
+                    }
+                    all_segments.append(&mut window_segments);
+                    let applied = flush_srt_to_player(
+                        file_id,
+                        &srt_path,
+                        &mut all_segments,
+                        &config.mode,
+                        state,
+                        app_handle,
+                        &mut first_attach,
+                    )
+                    .await?;
+                    applied_any |= applied;
+                    emit_progress(
+                        "transcribing",
+                        (pct_base + pct_span).min(96),
+                        &format!("已实时加载 {} 条字幕，边播边生成中…", all_segments.len()),
+                    );
+                }
+            } else {
+                let _ = tokio::fs::remove_file(&pcm_path).await;
             }
-            let _ = tokio::fs::remove_file(&pcm_path).await;
             if dynamic_eof && !is_backfill && win_actual_dur + 1.0 < win_dur {
                 if start_offset > 1.0 && dynamic_backfill.is_empty() {
                     let mut b = 0.0;
@@ -2083,11 +2143,11 @@ mod regression_tests {
         assert!((speech[2].1 - 30.1).abs() < 1e-6);
         assert!((speech[1].1 - speech[2].0).abs() < 1e-6);
 
-        // Continuous audio with no silences falls back to bounded chunks.
+        // Continuous audio with no silences falls back to bounded chunks (25s > 20s -> 2 parts).
         let continuous = speech_intervals_from_silences(&[], 25.0);
-        assert_eq!(continuous.len(), 3);
+        assert_eq!(continuous.len(), 2);
         assert_eq!(continuous[0].0, 0.0);
-        assert_eq!(continuous[2].1, 25.0);
+        assert_eq!(continuous[1].1, 25.0);
     }
 
     #[test]
@@ -2123,15 +2183,15 @@ mod regression_tests {
 
     #[test]
     fn stream_windows_prioritize_playhead_and_backfill_head() {
-        // Mid-film playhead at 180s on a 400s video: first 60s at 180..240, then 240..360, 360..400,
+        // Mid-film playhead at 180s on a 400s video: first 30s at 180..210, then 210..330, 330..400,
         // then backfill 0..120 and 120..180.
         let windows = build_stream_windows(180.0, Some(400.0), false);
         assert_eq!(
             windows,
             vec![
-                (180.0, 60.0),
-                (240.0, 120.0),
-                (360.0, 40.0),
+                (180.0, 30.0),
+                (210.0, 120.0),
+                (330.0, 70.0),
                 (0.0, 120.0),
                 (120.0, 60.0),
             ]
@@ -2139,7 +2199,10 @@ mod regression_tests {
 
         // Preview caps at 300s from start without backfill.
         let preview = build_stream_windows(0.0, Some(1800.0), true);
-        assert_eq!(preview, vec![(0.0, 60.0), (60.0, 120.0), (180.0, 120.0)]);
+        assert_eq!(
+            preview,
+            vec![(0.0, 30.0), (30.0, 120.0), (150.0, 120.0), (270.0, 30.0)]
+        );
 
         // Unknown duration in full mode returns empty vec to signal dynamic EOF streaming.
         assert!(build_stream_windows(0.0, None, false).is_empty());
