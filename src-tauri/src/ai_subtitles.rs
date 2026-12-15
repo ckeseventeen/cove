@@ -144,6 +144,8 @@ struct Service {
     chat_model: &'static str,
     /// A self-hosted service may have no chat model at the derived address.
     custom: bool,
+    /// Whether the transcription API returns per-segment timestamps (`verbose_json`).
+    supports_timestamps: bool,
 }
 
 /// Built-in services always use their own addresses. Only the custom service takes the
@@ -158,12 +160,17 @@ fn resolve_service(config: &AiSubtitleConfig) -> Result<Service> {
             .unwrap_or(fallback)
             .to_owned()
     };
-    let builtin = |transcription: &str, model: String, chat: &str, chat_model| Service {
+    let builtin = |transcription: &str,
+                   model: String,
+                   chat: &str,
+                   chat_model,
+                   supports_timestamps| Service {
         transcription: transcription.to_owned(),
         model,
         chat: chat.to_owned(),
         chat_model,
         custom: false,
+        supports_timestamps,
     };
     Ok(match config.provider.as_str() {
         "siliconflow" => builtin(
@@ -171,18 +178,21 @@ fn resolve_service(config: &AiSubtitleConfig) -> Result<Service> {
             model("FunAudioLLM/SenseVoiceSmall"),
             "https://api.siliconflow.cn/v1/chat/completions",
             "Qwen/Qwen2.5-7B-Instruct",
+            false,
         ),
         "groq" => builtin(
             "https://api.groq.com/openai/v1/audio/transcriptions",
             model("whisper-large-v3"),
             "https://api.groq.com/openai/v1/chat/completions",
             "llama-3.1-8b-instant",
+            true,
         ),
         "openai" => builtin(
             "https://api.openai.com/v1/audio/transcriptions",
             model("whisper-1"),
             "https://api.openai.com/v1/chat/completions",
             "gpt-4o-mini",
+            true,
         ),
         _ => {
             let transcription = config
@@ -211,6 +221,7 @@ fn resolve_service(config: &AiSubtitleConfig) -> Result<Service> {
                 chat,
                 chat_model: "default",
                 custom: true,
+                supports_timestamps: true,
             }
         }
     })
@@ -489,52 +500,305 @@ fn chunk_segments(response: &Value, offset: f64) -> Result<Vec<SubtitleSegment>>
         .collect())
 }
 
+const VAD_SAMPLE_RATE: u32 = 16_000;
+const VAD_BYTES_PER_SEC: usize = (VAD_SAMPLE_RATE as usize) * 2; // 16-bit mono PCM
+const VAD_MIN_SPEECH_SEC: f64 = 0.25;
+const VAD_MERGE_GAP_SEC: f64 = 0.40;
+const VAD_MERGE_MAX_SEC: f64 = 12.0;
+const VAD_SPLIT_TRIGGER_SEC: f64 = 15.0;
+const VAD_SPLIT_TARGET_SEC: f64 = 12.0;
+const VAD_PAD_SEC: f64 = 0.10;
+
+/// Parse ffmpeg `silencedetect` log lines into `(start, end)` silence intervals.
+fn parse_silence_intervals(stderr: &str, total_duration: f64) -> Vec<(f64, f64)> {
+    let mut intervals = Vec::new();
+    let mut open_start: Option<f64> = None;
+    for line in stderr.lines() {
+        if let Some((_, rest)) = line.split_once("silence_start:") {
+            if let Some(val) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                open_start = Some(val.clamp(0.0, total_duration));
+            }
+        } else if let Some((_, rest)) = line.split_once("silence_end:") {
+            if let Some(end) = rest
+                .trim()
+                .split(|c: char| c.is_whitespace() || c == '|')
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                let start = open_start.take().unwrap_or(0.0);
+                let end = end.clamp(start, total_duration);
+                if end > start {
+                    intervals.push((start, end));
+                }
+            }
+        }
+    }
+    if let Some(start) = open_start {
+        if total_duration > start {
+            intervals.push((start, total_duration));
+        }
+    }
+    intervals
+}
+
+/// Convert silence intervals into padded, merged, and bounded speech intervals for ASR.
+fn speech_intervals_from_silences(silences: &[(f64, f64)], total_duration: f64) -> Vec<(f64, f64)> {
+    if !total_duration.is_finite() || total_duration < VAD_MIN_SPEECH_SEC {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    let mut cursor = 0.0_f64;
+    for &(s_start, s_end) in silences {
+        if s_start > cursor + VAD_MIN_SPEECH_SEC {
+            raw.push((cursor, s_start));
+        }
+        cursor = cursor.max(s_end);
+    }
+    if total_duration > cursor + VAD_MIN_SPEECH_SEC {
+        raw.push((cursor, total_duration));
+    }
+
+    // Merge brief pauses between utterances into natural phrases.
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in raw {
+        if let Some(last) = merged.last_mut() {
+            if start - last.1 <= VAD_MERGE_GAP_SEC && end - last.0 <= VAD_MERGE_MAX_SEC {
+                last.1 = end;
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    // Add gentle padding without overlapping neighbors.
+    let len = merged.len();
+    for i in 0..len {
+        let lower = if i == 0 {
+            0.0
+        } else {
+            (merged[i - 1].1 + merged[i].0) * 0.5
+        };
+        let upper = if i + 1 == len {
+            total_duration
+        } else {
+            (merged[i].1 + merged[i + 1].0) * 0.5
+        };
+        merged[i].0 = (merged[i].0 - VAD_PAD_SEC).max(lower).max(0.0);
+        merged[i].1 = (merged[i].1 + VAD_PAD_SEC)
+            .min(upper)
+            .min(total_duration);
+    }
+
+    // Split overly long continuous runs so subtitles stay concise and within API limits.
+    let mut result = Vec::new();
+    for (start, end) in merged {
+        let dur = end - start;
+        if dur > VAD_SPLIT_TRIGGER_SEC {
+            let parts = (dur / VAD_SPLIT_TARGET_SEC).ceil() as usize;
+            let step = dur / parts as f64;
+            for idx in 0..parts {
+                let s = start + step * idx as f64;
+                let e = if idx + 1 == parts {
+                    end
+                } else {
+                    start + step * (idx + 1) as f64
+                };
+                if e - s >= VAD_MIN_SPEECH_SEC {
+                    result.push((s, e));
+                }
+            }
+        } else if dur >= VAD_MIN_SPEECH_SEC {
+            result.push((start, end));
+        }
+    }
+    result
+}
+
+/// Wrap raw 16-bit mono little-endian PCM samples in a 44-byte RIFF/WAVE header.
+fn pcm_bytes_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let byte_rate = sample_rate * 2;
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
+}
+
+/// Strip SenseVoice special markers like `<|zh|>`, `<|NEUTRAL|>`, `<|Speech|>` and tidy spacing.
+fn clean_asr_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("<|") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("|>") {
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Distribute a multi-sentence utterance proportionally across `[start, end]` when long.
+fn split_segment_sentences(start: f64, end: f64, text: &str) -> Vec<SubtitleSegment> {
+    let cleaned = clean_asr_text(text);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let duration = (end - start).max(0.2);
+    if duration <= 6.0 {
+        return vec![SubtitleSegment {
+            start,
+            end: start + duration,
+            text: cleaned,
+            translation: None,
+        }];
+    }
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = cleaned.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        current.push(ch);
+        let is_cjk_end = matches!(ch, '。' | '！' | '？');
+        let is_ascii_end = matches!(ch, '!' | '?')
+            || (ch == '.'
+                && chars.get(idx + 1).is_some_and(|next| next.is_whitespace())
+                && !chars
+                    .get(idx.wrapping_sub(1))
+                    .is_some_and(|prev| prev.is_ascii_digit()));
+        if (is_cjk_end || is_ascii_end) && current.trim().chars().count() >= 4 {
+            sentences.push(current.trim().to_owned());
+            current.clear();
+        }
+    }
+    if !current.trim().is_empty() {
+        if let Some(last) = sentences.last_mut() {
+            if current.trim().chars().count() < 3 {
+                last.push(' ');
+                last.push_str(current.trim());
+            } else {
+                sentences.push(current.trim().to_owned());
+            }
+        } else {
+            sentences.push(current.trim().to_owned());
+        }
+    }
+    if sentences.len() <= 1 {
+        return vec![SubtitleSegment {
+            start,
+            end: start + duration,
+            text: cleaned,
+            translation: None,
+        }];
+    }
+    let total_weight: usize = sentences
+        .iter()
+        .map(|s| s.chars().count().max(1))
+        .sum::<usize>()
+        .max(1);
+    let mut cursor = start;
+    let mut out = Vec::with_capacity(sentences.len());
+    let last_idx = sentences.len() - 1;
+    for (idx, sentence) in sentences.into_iter().enumerate() {
+        let weight = sentence.chars().count().max(1);
+        let seg_end = if idx == last_idx {
+            end
+        } else {
+            (cursor + duration * (weight as f64 / total_weight as f64)).min(end)
+        };
+        out.push(SubtitleSegment {
+            start: cursor,
+            end: seg_end.max(cursor + 0.2),
+            text: sentence,
+            translation: None,
+        });
+        cursor = seg_end;
+    }
+    out
+}
+
 async fn transcribe(
     client: &reqwest::Client,
     service: &Service,
     config: &AiSubtitleConfig,
     audio: Vec<u8>,
+    file_name: &str,
+    mime: &str,
 ) -> Result<Value> {
-    let file_part = Part::bytes(audio)
-        .file_name("audio.mp3")
-        .mime_str("audio/mpeg")
-        .map_err(|e| NimbusError::Internal(e.to_string()))?;
+    let mut attempt = 0u32;
+    loop {
+        let file_part = Part::bytes(audio.clone())
+            .file_name(file_name.to_owned())
+            .mime_str(mime)
+            .map_err(|e| NimbusError::Internal(e.to_string()))?;
 
-    let mut form = Form::new()
-        .part("file", file_part)
-        .text("model", service.model.clone())
-        .text("response_format", "verbose_json");
+        let mut form = Form::new()
+            .part("file", file_part)
+            .text("model", service.model.clone());
+        if service.supports_timestamps {
+            form = form.text("response_format", "verbose_json");
+        }
 
-    if let Some(lang) = config
-        .language
-        .as_deref()
-        .filter(|l| *l != "auto" && !l.is_empty())
-    {
-        form = form.text("language", lang.to_string());
-    }
+        if let Some(lang) = config
+            .language
+            .as_deref()
+            .filter(|l| *l != "auto" && !l.is_empty())
+        {
+            form = form.text("language", lang.to_string());
+        }
 
-    let mut request = client.post(&service.transcription).multipart(form);
-    if !config.api_key.trim().is_empty() {
-        request = request.bearer_auth(config.api_key.trim());
-    }
+        let mut request = client.post(&service.transcription).multipart(form);
+        if !config.api_key.trim().is_empty() {
+            request = request.bearer_auth(config.api_key.trim());
+        }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|e| NimbusError::Internal(format!("调用 AI 转写服务失败：{e}")))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| NimbusError::Internal(format!("调用 AI 转写服务失败：{e}")))?;
 
-    if !response.status().is_success() {
         let status = response.status();
-        let err_text = response.text().await.unwrap_or_default();
-        return Err(NimbusError::Internal(format!(
-            "AI 转写接口返回错误（HTTP {status}）：{err_text}"
-        )));
-    }
+        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+            && attempt < 2
+        {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(1500 * u64::from(attempt))).await;
+            continue;
+        }
 
-    response
-        .json()
-        .await
-        .map_err(|e| NimbusError::Internal(format!("解析 AI 转写结果失败：{e}")))
+        if !status.is_success() {
+            let err_text = response.text().await.unwrap_or_default();
+            return Err(NimbusError::Internal(format!(
+                "AI 转写接口返回错误（HTTP {status}）：{err_text}"
+            )));
+        }
+
+        return response
+            .json()
+            .await
+            .map_err(|e| NimbusError::Internal(format!("解析 AI 转写结果失败：{e}")));
+    }
 }
 
 /// One batch of lines translated in order, or why it could not be. A keyless custom
@@ -956,96 +1220,213 @@ async fn generate_with_input(
     tokio::fs::create_dir_all(&work_dir)
         .await
         .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
-    let list_path = work_dir.join("chunks.csv");
-    let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
-    quiet_tokio(&mut cmd);
-    cmd.kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .arg("-y");
-
-    if config.scope == "preview" {
-        cmd.args(["-t", "300"]);
-    }
-
-    cmd.args([
-        "-i",
-        media_input,
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-b:a",
-        "48k",
-        "-f",
-        "segment",
-        "-segment_format",
-        "mp3",
-        "-segment_time",
-        CHUNK_SECONDS,
-        "-reset_timestamps",
-        "1",
-        "-segment_list_type",
-        "csv",
-        "-segment_list",
-    ])
-    .arg(&list_path)
-    .arg(work_dir.join("chunk_%04d.mp3"));
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
-
-    let extract_output = tokio::select! {
-        biased;
-        _ = wait_cancel(cancel_rx) => {
-            // wait_with_output consumes `child`, and dropping the future triggers kill_on_drop(true).
-            return Err(cancel_error());
-        }
-        res = child.wait_with_output() => {
-            res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
-        }
-    };
-
-    let chunks = tokio::fs::read_to_string(&list_path)
-        .await
-        .map(|list| audio_chunks(&list, &work_dir))
-        .unwrap_or_default();
-    if !extract_output.status.success() || chunks.is_empty() {
-        let err_msg = String::from_utf8_lossy(&extract_output.stderr);
-        return Err(NimbusError::Internal(format!("音频提取失败：{err_msg}")));
-    }
-
-    // 2. Transcribe chunk by chunk, placing each chunk's segments on the video's timeline
     let mut segments = Vec::new();
-    for (index, (path, start)) in chunks.iter().enumerate() {
-        if *cancel_rx.borrow() {
-            return Err(cancel_error());
+    if service.supports_timestamps {
+        let list_path = work_dir.join("chunks.csv");
+        let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+        quiet_tokio(&mut cmd);
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .arg("-y");
+
+        if config.scope == "preview" {
+            cmd.args(["-t", "300"]);
         }
-        let message = if chunks.len() > 1 {
-            format!("AI 正在识别语音（{}/{}）...", index + 1, chunks.len())
-        } else {
-            "音频提取完成，AI 正在识别语音...".to_owned()
+
+        cmd.args([
+            "-i",
+            media_input,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "48k",
+            "-f",
+            "segment",
+            "-segment_format",
+            "mp3",
+            "-segment_time",
+            CHUNK_SECONDS,
+            "-reset_timestamps",
+            "1",
+            "-segment_list_type",
+            "csv",
+            "-segment_list",
+        ])
+        .arg(&list_path)
+        .arg(work_dir.join("chunk_%04d.mp3"));
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
+
+        let extract_output = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel_rx) => {
+                // wait_with_output consumes `child`, and dropping the future triggers kill_on_drop(true).
+                return Err(cancel_error());
+            }
+            res = child.wait_with_output() => {
+                res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
+            }
         };
-        emit_progress(
-            "transcribing",
-            40 + (35 * index / chunks.len()) as u32,
-            &message,
-        );
-        let audio = tokio::fs::read(path)
+
+        let chunks = tokio::fs::read_to_string(&list_path)
             .await
-            .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
-        if audio.len() as u64 > UPLOAD_LIMIT {
-            return Err(NimbusError::Validation("音频文件过大，限制 25MB".into()));
+            .map(|list| audio_chunks(&list, &work_dir))
+            .unwrap_or_default();
+        if !extract_output.status.success() || chunks.is_empty() {
+            let err_msg = String::from_utf8_lossy(&extract_output.stderr);
+            return Err(NimbusError::Internal(format!("音频提取失败：{err_msg}")));
         }
-        let response = tokio::select! {
+
+        // 2. Transcribe chunk by chunk, placing each chunk's segments on the video's timeline
+        for (index, (path, start)) in chunks.iter().enumerate() {
+            if *cancel_rx.borrow() {
+                return Err(cancel_error());
+            }
+            let message = if chunks.len() > 1 {
+                format!("AI 正在识别语音（{}/{}）...", index + 1, chunks.len())
+            } else {
+                "音频提取完成，AI 正在识别语音...".to_owned()
+            };
+            emit_progress(
+                "transcribing",
+                40 + (35 * index / chunks.len()) as u32,
+                &message,
+            );
+            let audio = tokio::fs::read(path)
+                .await
+                .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+            if audio.len() as u64 > UPLOAD_LIMIT {
+                return Err(NimbusError::Validation("音频文件过大，限制 25MB".into()));
+            }
+            let response = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+                res = transcribe(&client, service, config, audio, "audio.mp3", "audio/mpeg") => res?,
+            };
+            segments.extend(chunk_segments(&response, *start)?);
+        }
+    } else {
+        // Services like SiliconFlow SenseVoiceSmall return plain text without timestamps:
+        // extract mono 16kHz s16le PCM and detect speech pauses via ffmpeg silencedetect in one pass.
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        let pcm_path = work_dir.join("audio.pcm");
+        let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+        quiet_tokio(&mut cmd);
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .arg("-y");
+
+        if config.scope == "preview" {
+            cmd.args(["-t", "300"]);
+        }
+
+        cmd.args([
+            "-i",
+            media_input,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-af",
+            "silencedetect=noise=-30dB:d=0.4",
+            "-f",
+            "s16le",
+        ])
+        .arg(&pcm_path);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
+
+        let extract_output = tokio::select! {
             biased;
             _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
-            res = transcribe(&client, service, config, audio) => res?,
+            res = child.wait_with_output() => {
+                res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
+            }
         };
-        segments.extend(chunk_segments(&response, *start)?);
+
+        let pcm_meta = tokio::fs::metadata(&pcm_path).await.ok();
+        let pcm_len = pcm_meta.map(|m| m.len()).unwrap_or(0);
+        if !extract_output.status.success() || pcm_len < (VAD_BYTES_PER_SEC / 4) as u64 {
+            let err_msg = String::from_utf8_lossy(&extract_output.stderr);
+            return Err(NimbusError::Internal(format!("音频提取失败：{err_msg}")));
+        }
+
+        let total_duration = pcm_len as f64 / VAD_BYTES_PER_SEC as f64;
+        let stderr_text = String::from_utf8_lossy(&extract_output.stderr);
+        let silences = parse_silence_intervals(&stderr_text, total_duration);
+        let intervals = speech_intervals_from_silences(&silences, total_duration);
+        if intervals.is_empty() {
+            return Err(NimbusError::Internal(
+                "未能从音频中检测到有效语音片段".into(),
+            ));
+        }
+
+        let mut pcm_file = tokio::fs::File::open(&pcm_path)
+            .await
+            .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+
+        let total_intervals = intervals.len();
+        for (index, (start, end)) in intervals.into_iter().enumerate() {
+            if *cancel_rx.borrow() {
+                return Err(cancel_error());
+            }
+            let message = format!(
+                "AI 正在识别语音片段（{}/{}）...",
+                index + 1,
+                total_intervals
+            );
+            emit_progress(
+                "transcribing",
+                40 + (35 * index / total_intervals) as u32,
+                &message,
+            );
+
+            let start_sample = (start * f64::from(VAD_SAMPLE_RATE)).floor().max(0.0) as u64;
+            let end_sample = (end * f64::from(VAD_SAMPLE_RATE)).ceil().max(0.0) as u64;
+            let start_byte = (start_sample * 2).min(pcm_len);
+            let end_byte = (end_sample * 2).min(pcm_len);
+            if end_byte <= start_byte {
+                continue;
+            }
+            let slice_len = (end_byte - start_byte) as usize;
+            let mut pcm_buf = vec![0u8; slice_len];
+            pcm_file
+                .seek(std::io::SeekFrom::Start(start_byte))
+                .await
+                .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+            pcm_file
+                .read_exact(&mut pcm_buf)
+                .await
+                .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+
+            let wav = pcm_bytes_to_wav(&pcm_buf, VAD_SAMPLE_RATE);
+            if wav.len() as u64 > UPLOAD_LIMIT {
+                continue;
+            }
+            let response = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+                res = transcribe(&client, service, config, wav, "audio.wav", "audio/wav") => res?,
+            };
+            if response.get("segments").and_then(Value::as_array).is_some() {
+                segments.extend(chunk_segments(&response, start)?);
+            } else if let Some(text) = response.get("text").and_then(Value::as_str) {
+                segments.extend(split_segment_sentences(start, end, text));
+            }
+        }
     }
 
     if segments.is_empty() {
@@ -1347,5 +1728,83 @@ mod regression_tests {
             .unwrap()
             .is_empty());
         assert!(chunk_segments(&serde_json::json!({ "text": "hi" }), 0.0).is_err());
+    }
+
+    #[test]
+    fn siliconflow_uses_vad_mode_while_other_providers_request_timestamps() {
+        assert!(!resolve_service(&config("siliconflow", None, "original"))
+            .unwrap()
+            .supports_timestamps);
+        for provider in ["groq", "openai", "custom"] {
+            assert!(resolve_service(&config(provider, None, "original"))
+                .unwrap()
+                .supports_timestamps);
+        }
+    }
+
+    #[test]
+    fn parses_ffmpeg_silencedetect_including_trailing_silence() {
+        let stderr = "\
+[silencedetect @ 0x123] silence_start: 0.000
+[silencedetect @ 0x123] silence_end: 1.500 | silence_duration: 1.500
+[silencedetect @ 0x123] silence_start: 5.250
+[silencedetect @ 0x123] silence_end: 6.750 | silence_duration: 1.500
+[silencedetect @ 0x123] silence_start: 9.000
+";
+        let intervals = parse_silence_intervals(stderr, 10.0);
+        assert_eq!(intervals, vec![(0.0, 1.5), (5.25, 6.75), (9.0, 10.0)]);
+    }
+
+    #[test]
+    fn speech_intervals_invert_merge_pad_and_split_long_runs() {
+        // Silences: [0, 1], brief gap [3, 3.3], long gap [5, 8], trailing [30, 32]
+        // Raw speech: [1, 3], [3.3, 5], [8, 30]
+        // [1, 3] and [3.3, 5] merge (gap 0.3 <= 0.4) into [1, 5] -> padded to [0.9, 5.1]
+        // [8, 30] padded to [7.9, 30.1] (dur 22.2 > 15s) -> split into 2 equal parts
+        let silences = vec![(0.0, 1.0), (3.0, 3.3), (5.0, 8.0), (30.0, 32.0)];
+        let speech = speech_intervals_from_silences(&silences, 32.0);
+        assert_eq!(speech.len(), 3);
+        assert!((speech[0].0 - 0.9).abs() < 1e-6);
+        assert!((speech[0].1 - 5.1).abs() < 1e-6);
+        assert!((speech[1].0 - 7.9).abs() < 1e-6);
+        assert!((speech[2].1 - 30.1).abs() < 1e-6);
+        assert!((speech[1].1 - speech[2].0).abs() < 1e-6);
+
+        // Continuous audio with no silences falls back to bounded chunks.
+        let continuous = speech_intervals_from_silences(&[], 25.0);
+        assert_eq!(continuous.len(), 3);
+        assert_eq!(continuous[0].0, 0.0);
+        assert_eq!(continuous[2].1, 25.0);
+    }
+
+    #[test]
+    fn cleans_sensevoice_special_tokens_and_builds_valid_wav() {
+        let cleaned = clean_asr_text("<|zh|><|NEUTRAL|><|Speech|>  你好   世界！ <|BGM|>");
+        assert_eq!(cleaned, "你好 世界！");
+
+        let pcm = vec![0u8; 640];
+        let wav = pcm_bytes_to_wav(&pcm, 16_000);
+        assert_eq!(wav.len(), 44 + pcm.len());
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+    }
+
+    #[test]
+    fn splits_long_multi_sentence_utterances_proportionally() {
+        let short = split_segment_sentences(1.0, 4.0, "<|en|>Hello world. How are you?");
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].text, "Hello world. How are you?");
+        assert_eq!(short[0].start, 1.0);
+        assert_eq!(short[0].end, 4.0);
+
+        let long = split_segment_sentences(10.0, 20.0, "第一句台词很长。第二句台词很长。");
+        assert_eq!(long.len(), 2);
+        assert_eq!(long[0].text, "第一句台词很长。");
+        assert_eq!(long[1].text, "第二句台词很长。");
+        assert!((long[0].start - 10.0).abs() < 1e-6);
+        assert!((long[0].end - 15.0).abs() < 1e-6);
+        assert!((long[1].start - 15.0).abs() < 1e-6);
+        assert!((long[1].end - 20.0).abs() < 1e-6);
     }
 }
