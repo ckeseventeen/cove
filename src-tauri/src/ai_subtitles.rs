@@ -54,6 +54,10 @@ pub struct AiSubtitleConfig {
     pub language: Option<String>, // "auto" | "zh" | "en" | "ja" | "ko" etc.
 }
 
+fn default_auto_generate() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSubtitleSettingsFile {
@@ -63,6 +67,8 @@ pub struct AiSubtitleSettingsFile {
     pub language: String,
     pub custom_base_url: String,
     pub custom_model: String,
+    #[serde(default = "default_auto_generate")]
+    pub auto_generate: bool,
 }
 
 impl Default for AiSubtitleSettingsFile {
@@ -70,10 +76,11 @@ impl Default for AiSubtitleSettingsFile {
         Self {
             provider: "siliconflow".into(),
             mode: "translate_zh".into(),
-            scope: "preview".into(),
+            scope: "full".into(),
             language: "auto".into(),
             custom_base_url: String::new(),
             custom_model: String::new(),
+            auto_generate: true,
         }
     }
 }
@@ -87,6 +94,7 @@ pub struct AiSubtitleSettingsView {
     pub language: String,
     pub custom_base_url: String,
     pub custom_model: String,
+    pub auto_generate: bool,
     pub saved_keys: HashMap<String, bool>,
 }
 
@@ -99,6 +107,7 @@ pub struct AiSubtitleSettingsSave {
     pub language: Option<String>,
     pub custom_base_url: Option<String>,
     pub custom_model: Option<String>,
+    pub auto_generate: Option<bool>,
     pub api_keys: Option<HashMap<String, String>>,
 }
 
@@ -129,13 +138,17 @@ pub struct SubtitleResult {
     pub applied: bool,
 }
 
-/// Audio is sent in chunks of this many seconds: about 3.6 MB each at 48 kb/s, well under
-/// the 25 MB upload limit of the hosted services, so a whole film of any length fits.
-const CHUNK_SECONDS: &str = "600";
 const UPLOAD_LIMIT: u64 = 25 * 1024 * 1024;
 /// A sliver left over at the very end is skipped; services reject clips this short.
+#[cfg(test)]
 const MIN_CHUNK_SECONDS: f64 = 1.0;
 const TRANSLATION_BATCH: usize = 30;
+/// Streaming subtitle windows: short first window for fast time-to-first-subtitle,
+/// followed by 2-minute rolling windows that hot-reload into mpv as playback continues.
+const STREAM_FIRST_WINDOW_SEC: f64 = 60.0;
+const STREAM_WINDOW_SEC: f64 = 120.0;
+const STREAM_PREVIEW_LIMIT_SEC: f64 = 300.0;
+const VAD_FLUSH_EVERY: usize = 4;
 
 struct Service {
     transcription: String,
@@ -293,7 +306,7 @@ fn normalize_settings(settings: &mut AiSubtitleSettingsFile) {
         settings.mode = "translate_zh".into();
     }
     if !matches!(settings.scope.as_str(), "full" | "preview") {
-        settings.scope = "preview".into();
+        settings.scope = "full".into();
     }
     let lang = settings.language.trim().to_owned();
     settings.language = if lang.is_empty() { "auto".into() } else { lang };
@@ -395,6 +408,7 @@ fn build_settings_view(settings: AiSubtitleSettingsFile) -> AiSubtitleSettingsVi
         language: settings.language,
         custom_base_url: settings.custom_base_url,
         custom_model: settings.custom_model,
+        auto_generate: settings.auto_generate,
         saved_keys,
     }
 }
@@ -433,6 +447,9 @@ pub async fn ai_subtitle_settings_save(patch: AiSubtitleSettingsSave) -> Result<
         if let Some(custom_model) = patch.custom_model {
             settings.custom_model = custom_model;
         }
+        if let Some(auto_generate) = patch.auto_generate {
+            settings.auto_generate = auto_generate;
+        }
         normalize_settings(&mut settings);
         if let Some(api_keys) = patch.api_keys {
             for (provider, value) in api_keys {
@@ -448,6 +465,7 @@ pub async fn ai_subtitle_settings_save(patch: AiSubtitleSettingsSave) -> Result<
 
 /// Chunks listed by ffmpeg's `-segment_list_type csv` (`name,start,end` per line), each with
 /// its start in the whole audio.
+#[cfg(test)]
 fn audio_chunks(list: &str, dir: &Path) -> Vec<(PathBuf, f64)> {
     list.lines()
         .filter_map(|line| {
@@ -1047,12 +1065,222 @@ fn cancel_error() -> NimbusError {
     NimbusError::Validation("已取消生成字幕".into())
 }
 
+/// Plan rolling `(start_sec, duration_sec)` windows starting from the current playhead.
+/// Returns an empty `Vec` when `duration` is unknown and `preview_only` is false (signals
+/// dynamic EOF-driven forward streaming).
+fn build_stream_windows(
+    start_offset: f64,
+    duration: Option<f64>,
+    preview_only: bool,
+) -> Vec<(f64, f64)> {
+    let start = if start_offset.is_finite() {
+        start_offset.max(0.0)
+    } else {
+        0.0
+    };
+    let known_dur = duration.filter(|d| d.is_finite() && *d > 1.0);
+    let forward_end = if preview_only {
+        let cap = start + STREAM_PREVIEW_LIMIT_SEC;
+        known_dur.map(|d| d.min(cap)).unwrap_or(cap)
+    } else if let Some(dur) = known_dur {
+        dur
+    } else {
+        return Vec::new();
+    };
+
+    let mut windows = Vec::new();
+    let mut cursor = start;
+    let mut first = true;
+    while cursor + 0.5 < forward_end {
+        let step = if first {
+            STREAM_FIRST_WINDOW_SEC
+        } else {
+            STREAM_WINDOW_SEC
+        };
+        let end = (cursor + step).min(forward_end);
+        windows.push((cursor, end - cursor));
+        cursor = end;
+        first = false;
+    }
+
+    if !preview_only && start > 1.0 {
+        let mut back = 0.0_f64;
+        while back + 0.5 < start {
+            let end = (back + STREAM_WINDOW_SEC).min(start);
+            windows.push((back, end - back));
+            back = end;
+        }
+    }
+    windows
+}
+
+async fn translate_segments_in_place(
+    client: &reqwest::Client,
+    service: &Service,
+    api_key: &str,
+    segments: &mut [SubtitleSegment],
+    cancel_rx: &mut watch::Receiver<bool>,
+    strict: bool,
+) -> Result<()> {
+    for chunk in segments.chunks_mut(TRANSLATION_BATCH) {
+        if *cancel_rx.borrow() {
+            return Err(cancel_error());
+        }
+        let lines: Vec<String> = chunk.iter().map(|s| s.text.clone()).collect();
+        let mut translated = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+            res = translate_batch(client, service, api_key, &lines) => res,
+        };
+        if translated.is_err() {
+            translated = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+                res = translate_batch(client, service, api_key, &lines) => res,
+            };
+        }
+        match translated {
+            Ok(translated) => {
+                for (seg, trans) in chunk.iter_mut().zip(translated) {
+                    seg.translation = Some(trans);
+                }
+            }
+            Err(reason) => {
+                if strict {
+                    return Err(NimbusError::Validation(format!(
+                        "字幕翻译失败（{reason}），请检查翻译服务后重试"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn flush_srt_to_player(
+    file_id: &str,
+    srt_path: &Path,
+    segments: &mut [SubtitleSegment],
+    mode: &str,
+    state: &AppState,
+    app_handle: &tauri::AppHandle,
+    first_attach: &mut bool,
+) -> Result<bool> {
+    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let srt_content = build_srt_content(segments, mode);
+    if srt_content.is_empty() {
+        return Ok(false);
+    }
+    let tmp_path = srt_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    if tokio::fs::write(&tmp_path, &srt_content).await.is_ok() {
+        if tokio::fs::rename(&tmp_path, srt_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            tokio::fs::write(srt_path, &srt_content)
+                .await
+                .map_err(|e| NimbusError::Internal(format!("写入字幕文件失败：{e}")))?;
+        }
+    } else {
+        tokio::fs::write(srt_path, &srt_content)
+            .await
+            .map_err(|e| NimbusError::Internal(format!("写入字幕文件失败：{e}")))?;
+    }
+
+    let srt_str = srt_path.to_string_lossy().to_string();
+    let applied = state
+        .player
+        .sync_subtitle_for_file(file_id, &srt_str)
+        .await?;
+    if applied && *first_attach {
+        *first_attach = false;
+        let snapshot = state.player.status().await;
+        let _ = app_handle.emit("nimbus-player-state", &snapshot);
+    }
+    Ok(applied)
+}
+
 #[tauri::command]
 pub async fn ai_subtitles_generate(
     file_id: String,
-    mut config: AiSubtitleConfig,
+    config: AiSubtitleConfig,
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
+) -> Result<SubtitleResult> {
+    run_generate(window.app_handle().clone(), &state, file_id, config, false).await
+}
+
+/// Silently start streaming AI subtitles in the background when playback starts on a video
+/// that has no matching subtitle track yet (controlled by `settings.auto_generate`).
+pub(crate) async fn maybe_auto_start(app_handle: tauri::AppHandle, file_id: String) {
+    if validate_file_id(&file_id).is_err() {
+        return;
+    }
+    // Give mpv embedded tracks and sidecar_subtitles::load a brief moment to settle.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let state = app_handle.state::<AppState>();
+    if state.player.current_file_id().as_deref() != Some(file_id.as_str()) {
+        return;
+    }
+    if find_cached_srt(&file_id).is_some() || ACTIVE_JOBS.lock().contains_key(&file_id) {
+        return;
+    }
+
+    let loaded = tokio::task::spawn_blocking(|| {
+        let settings = load_settings_from(&settings_file_path());
+        if !settings.auto_generate {
+            return None;
+        }
+        let key = load_provider_key(&settings.provider, &settings.provider).unwrap_or_default();
+        if key.is_empty() && settings.provider != "custom" {
+            return None;
+        }
+        find_ffmpeg()?;
+        Some((settings, key))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((settings, api_key)) = loaded else {
+        return;
+    };
+
+    let want_chinese = matches!(settings.mode.as_str(), "translate_zh" | "bilingual");
+    if state
+        .player
+        .has_subtitle_for_auto_ai(&file_id, want_chinese)
+        .await
+    {
+        return;
+    }
+
+    let config = AiSubtitleConfig {
+        provider: settings.provider.clone(),
+        api_key,
+        base_url: if settings.provider == "custom" && !settings.custom_base_url.is_empty() {
+            Some(settings.custom_base_url)
+        } else {
+            None
+        },
+        model: if settings.provider == "custom" && !settings.custom_model.is_empty() {
+            Some(settings.custom_model)
+        } else {
+            None
+        },
+        mode: settings.mode,
+        scope: settings.scope,
+        language: Some(settings.language),
+    };
+
+    let _ = run_generate(app_handle.clone(), &state, file_id, config, true).await;
+}
+
+async fn run_generate(
+    app_handle: tauri::AppHandle,
+    state: &AppState,
+    file_id: String,
+    mut config: AiSubtitleConfig,
+    auto_mode: bool,
 ) -> Result<SubtitleResult> {
     validate_file_id(&file_id)?;
 
@@ -1061,7 +1289,7 @@ pub async fn ai_subtitles_generate(
         file_id: file_id.clone(),
         stage: "starting".into(),
         percent: 3,
-        message: "正在准备音频…".into(),
+        message: "正在准备边播边生成字幕…".into(),
     };
     {
         let mut jobs = ACTIVE_JOBS.lock();
@@ -1078,7 +1306,6 @@ pub async fn ai_subtitles_generate(
     }
     let _job_guard = ActiveJobGuard(file_id.clone());
 
-    let app_handle = window.app_handle().clone();
     let emit_progress = |stage: &str, percent: u32, message: &str| {
         let progress = SubtitleProgress {
             file_id: file_id.clone(),
@@ -1091,6 +1318,7 @@ pub async fn ai_subtitles_generate(
         }
         let _ = app_handle.emit("ai-subtitles-progress", progress);
     };
+    emit_progress("starting", 3, "正在准备边播边生成字幕…");
 
     // Resolve API key from input or Keychain.
     let provider_for_key = config.provider.clone();
@@ -1106,7 +1334,7 @@ pub async fn ai_subtitles_generate(
         if config.api_key.is_empty() && config.provider != "custom" {
             return Err(NimbusError::Validation("请先填写或保存 AI 字幕服务的 API Key".into()));
         }
-    } else if AI_PROVIDERS.contains(&provider_for_key.as_str()) {
+    } else if !auto_mode && AI_PROVIDERS.contains(&provider_for_key.as_str()) {
         let key_to_save = entered_key.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let settings = load_settings_from(&settings_file_path());
@@ -1127,7 +1355,7 @@ pub async fn ai_subtitles_generate(
         (crate::paths::native(&file.remote_path).to_string_lossy().into_owned(), None)
     } else if provider == "smb" {
         (
-            crate::smb::local_file(&state, &file.account_id, &file.remote_path)
+            crate::smb::local_file(state, &file.account_id, &file.remote_path)
                 .await?
                 .to_string_lossy()
                 .into_owned(),
@@ -1143,10 +1371,11 @@ pub async fn ai_subtitles_generate(
         &config,
         &service,
         &media_input,
-        &state,
+        state,
         &app_handle,
         &emit_progress,
         &mut cancel_rx,
+        auto_mode,
     )
     .await;
 
@@ -1172,6 +1401,7 @@ async fn generate_with_input(
     app_handle: &tauri::AppHandle,
     emit_progress: &(impl Fn(&str, u32, &str) + Sync),
     cancel_rx: &mut watch::Receiver<bool>,
+    auto_mode: bool,
 ) -> Result<SubtitleResult> {
     if media_input.starts_with('-') {
         return Err(NimbusError::Validation("无效的媒体路径".into()));
@@ -1190,16 +1420,17 @@ async fn generate_with_input(
         .build()
         .map_err(|e| NimbusError::Internal(e.to_string()))?;
     let translate = matches!(config.mode.as_str(), "translate_zh" | "bilingual");
+    let api_key = config.api_key.trim();
 
     // Ask a custom service to translate one line first, so a missing chat model is
-    // reported now rather than after the whole film has been read and transcribed.
+    // reported now rather than after audio has been transcribed.
     if translate && service.custom {
         emit_progress("checking", 5, "正在检查翻译服务...");
         let lines = ["Hello.".to_owned()];
         let probe = tokio::select! {
             biased;
             _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
-            res = translate_batch(&client, service, config.api_key.trim(), &lines) => res,
+            res = translate_batch(&client, service, api_key, &lines) => res,
         };
         if let Err(reason) = probe {
             return Err(NimbusError::Validation(format!(
@@ -1212,296 +1443,375 @@ async fn generate_with_input(
         return Err(cancel_error());
     }
 
-    emit_progress("extracting", 10, "正在从视频提取音频轨...");
+    let status = state.player.status().await;
+    let playing_this = status.file_id.as_deref() == Some(file_id);
+    let duration = if playing_this && status.duration.is_finite() && status.duration > 1.0 {
+        Some(status.duration)
+    } else {
+        None
+    };
+    let start_offset = if playing_this && status.position.is_finite() && status.position >= 15.0 {
+        (status.position - 5.0).max(0.0)
+    } else {
+        0.0
+    };
+    let preview_only = config.scope == "preview";
 
-    // One pass over the video writes the audio in chunks, so cloud files are read only once.
     let work_dir = std::env::temp_dir().join(format!("cove_audio_{}", uuid::Uuid::new_v4()));
     let _temp_guard = TempAudio(work_dir.clone());
     tokio::fs::create_dir_all(&work_dir)
         .await
         .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
-    let mut segments = Vec::new();
-    if service.supports_timestamps {
-        let list_path = work_dir.join("chunks.csv");
-        let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
-        quiet_tokio(&mut cmd);
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .arg("-y");
 
-        if config.scope == "preview" {
-            cmd.args(["-t", "300"]);
+    validate_file_id(file_id)?;
+    let srt_path = get_subtitles_dir().join(format!("{file_id}.srt"));
+    let mut all_segments: Vec<SubtitleSegment> = Vec::new();
+    let mut first_attach = true;
+    let mut applied_any = false;
+
+    let planned = build_stream_windows(start_offset, duration, preview_only);
+    let dynamic_eof = planned.is_empty();
+    let mut dynamic_cursor = start_offset;
+    let mut dynamic_backfill: Vec<(f64, f64)> = Vec::new();
+    let mut dynamic_idx = 0usize;
+    let total_planned = planned.len().max(1);
+    let mut planned_idx = 0usize;
+
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(cancel_error());
+        }
+        if auto_mode && state.player.current_file_id().as_deref() != Some(file_id) {
+            // Viewer switched away from an auto-started video: stop cleanly without wasting quota.
+            break;
         }
 
-        cmd.args([
-            "-i",
-            media_input,
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-b:a",
-            "48k",
-            "-f",
-            "segment",
-            "-segment_format",
-            "mp3",
-            "-segment_time",
-            CHUNK_SECONDS,
-            "-reset_timestamps",
-            "1",
-            "-segment_list_type",
-            "csv",
-            "-segment_list",
-        ])
-        .arg(&list_path)
-        .arg(work_dir.join("chunk_%04d.mp3"));
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
-
-        let extract_output = tokio::select! {
-            biased;
-            _ = wait_cancel(cancel_rx) => {
-                // wait_with_output consumes `child`, and dropping the future triggers kill_on_drop(true).
-                return Err(cancel_error());
+        let (win_start, win_dur, is_backfill, pct_base, pct_span) = if !dynamic_eof {
+            if planned_idx >= planned.len() {
+                break;
             }
-            res = child.wait_with_output() => {
-                res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
-            }
+            let (ws, wd) = planned[planned_idx];
+            let pct_base = 8 + (88 * planned_idx / total_planned) as u32;
+            let pct_span = (88 / total_planned).max(1) as u32;
+            planned_idx += 1;
+            (ws, wd, ws < start_offset, pct_base, pct_span)
+        } else if let Some(pair) = dynamic_backfill.pop() {
+            (pair.0, pair.1, true, 90, 5)
+        } else {
+            let wd = if dynamic_idx == 0 {
+                STREAM_FIRST_WINDOW_SEC
+            } else {
+                STREAM_WINDOW_SEC
+            };
+            let ws = dynamic_cursor;
+            dynamic_cursor += wd;
+            dynamic_idx += 1;
+            let pct_base = (8 + (dynamic_idx as u32 * 8)).min(88);
+            (ws, wd, false, pct_base, 8)
         };
 
-        let chunks = tokio::fs::read_to_string(&list_path)
-            .await
-            .map(|list| audio_chunks(&list, &work_dir))
-            .unwrap_or_default();
-        if !extract_output.status.success() || chunks.is_empty() {
-            let err_msg = String::from_utf8_lossy(&extract_output.stderr);
-            return Err(NimbusError::Internal(format!("音频提取失败：{err_msg}")));
-        }
+        let status_msg = if all_segments.is_empty() {
+            "正在流式提取首段音频并识别字幕…".to_owned()
+        } else {
+            format!("已实时加载 {} 条字幕，边播边生成中…", all_segments.len())
+        };
+        emit_progress("transcribing", pct_base.min(95), &status_msg);
 
-        // 2. Transcribe chunk by chunk, placing each chunk's segments on the video's timeline
-        for (index, (path, start)) in chunks.iter().enumerate() {
-            if *cancel_rx.borrow() {
-                return Err(cancel_error());
+        if service.supports_timestamps {
+            let mp3_path = work_dir.join(format!("win_{win_start:.0}.mp3"));
+            let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+            quiet_tokio(&mut cmd);
+            cmd.kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .arg("-y");
+            if win_start > 0.0 {
+                cmd.args(["-ss", &format!("{win_start:.3}")]);
             }
-            let message = if chunks.len() > 1 {
-                format!("AI 正在识别语音（{}/{}）...", index + 1, chunks.len())
-            } else {
-                "音频提取完成，AI 正在识别语音...".to_owned()
+            cmd.args([
+                "-i",
+                media_input,
+                "-t",
+                &format!("{win_dur:.3}"),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "48k",
+                "-f",
+                "mp3",
+            ])
+            .arg(&mp3_path);
+
+            let child = cmd
+                .spawn()
+                .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
+            let extract_output = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
+                res = child.wait_with_output() => {
+                    res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
+                }
             };
-            emit_progress(
-                "transcribing",
-                40 + (35 * index / chunks.len()) as u32,
-                &message,
-            );
-            let audio = tokio::fs::read(path)
-                .await
-                .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+
+            let audio = tokio::fs::read(&mp3_path).await.unwrap_or_default();
+            let _ = tokio::fs::remove_file(&mp3_path).await;
+            if !extract_output.status.success() || audio.len() < 1024 {
+                if !all_segments.is_empty() || win_start > start_offset {
+                    if dynamic_eof && !is_backfill && start_offset > 1.0 && dynamic_backfill.is_empty() {
+                        let mut b = 0.0;
+                        while b + 0.5 < start_offset {
+                            let e = (b + STREAM_WINDOW_SEC).min(start_offset);
+                            dynamic_backfill.push((b, e - b));
+                            b = e;
+                        }
+                        dynamic_backfill.reverse();
+                        continue;
+                    }
+                    if !is_backfill {
+                        break;
+                    }
+                    continue;
+                }
+                let err_msg = String::from_utf8_lossy(&extract_output.stderr);
+                return Err(NimbusError::Internal(format!("音频提取失败：{err_msg}")));
+            }
             if audio.len() as u64 > UPLOAD_LIMIT {
-                return Err(NimbusError::Validation("音频文件过大，限制 25MB".into()));
+                return Err(NimbusError::Validation("音频片段过大，限制 25MB".into()));
             }
             let response = tokio::select! {
                 biased;
                 _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
                 res = transcribe(&client, service, config, audio, "audio.mp3", "audio/mpeg") => res?,
             };
-            segments.extend(chunk_segments(&response, *start)?);
-        }
-    } else {
-        // Services like SiliconFlow SenseVoiceSmall return plain text without timestamps:
-        // extract mono 16kHz s16le PCM and detect speech pauses via ffmpeg silencedetect in one pass.
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-        let pcm_path = work_dir.join("audio.pcm");
-        let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
-        quiet_tokio(&mut cmd);
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .arg("-y");
-
-        if config.scope == "preview" {
-            cmd.args(["-t", "300"]);
-        }
-
-        cmd.args([
-            "-i",
-            media_input,
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-af",
-            "silencedetect=noise=-30dB:d=0.4",
-            "-f",
-            "s16le",
-        ])
-        .arg(&pcm_path);
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
-
-        let extract_output = tokio::select! {
-            biased;
-            _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
-            res = child.wait_with_output() => {
-                res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
+            let mut batch = chunk_segments(&response, win_start)?;
+            if !batch.is_empty() {
+                if translate {
+                    let strict = all_segments.is_empty();
+                    translate_segments_in_place(&client, service, api_key, &mut batch, cancel_rx, strict)
+                        .await?;
+                }
+                all_segments.extend(batch);
+                let applied = flush_srt_to_player(
+                    file_id,
+                    &srt_path,
+                    &mut all_segments,
+                    &config.mode,
+                    state,
+                    app_handle,
+                    &mut first_attach,
+                )
+                .await?;
+                applied_any |= applied;
             }
-        };
+        } else {
+            // Services like SiliconFlow SenseVoiceSmall return plain text without timestamps:
+            // extract mono 16kHz s16le PCM and detect speech pauses via ffmpeg silencedetect per window.
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-        let pcm_meta = tokio::fs::metadata(&pcm_path).await.ok();
-        let pcm_len = pcm_meta.map(|m| m.len()).unwrap_or(0);
-        if !extract_output.status.success() || pcm_len < (VAD_BYTES_PER_SEC / 4) as u64 {
-            let err_msg = String::from_utf8_lossy(&extract_output.stderr);
-            return Err(NimbusError::Internal(format!("音频提取失败：{err_msg}")));
-        }
-
-        let total_duration = pcm_len as f64 / VAD_BYTES_PER_SEC as f64;
-        let stderr_text = String::from_utf8_lossy(&extract_output.stderr);
-        let silences = parse_silence_intervals(&stderr_text, total_duration);
-        let intervals = speech_intervals_from_silences(&silences, total_duration);
-        if intervals.is_empty() {
-            return Err(NimbusError::Internal(
-                "未能从音频中检测到有效语音片段".into(),
-            ));
-        }
-
-        let mut pcm_file = tokio::fs::File::open(&pcm_path)
-            .await
-            .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
-
-        let total_intervals = intervals.len();
-        for (index, (start, end)) in intervals.into_iter().enumerate() {
-            if *cancel_rx.borrow() {
-                return Err(cancel_error());
+            let pcm_path = work_dir.join("win_audio.pcm");
+            let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+            quiet_tokio(&mut cmd);
+            cmd.kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .arg("-y");
+            if win_start > 0.0 {
+                cmd.args(["-ss", &format!("{win_start:.3}")]);
             }
-            let message = format!(
-                "AI 正在识别语音片段（{}/{}）...",
-                index + 1,
-                total_intervals
-            );
-            emit_progress(
-                "transcribing",
-                40 + (35 * index / total_intervals) as u32,
-                &message,
-            );
+            cmd.args([
+                "-i",
+                media_input,
+                "-t",
+                &format!("{win_dur:.3}"),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-af",
+                "silencedetect=noise=-30dB:d=0.4",
+                "-f",
+                "s16le",
+            ])
+            .arg(&pcm_path);
 
-            let start_sample = (start * f64::from(VAD_SAMPLE_RATE)).floor().max(0.0) as u64;
-            let end_sample = (end * f64::from(VAD_SAMPLE_RATE)).ceil().max(0.0) as u64;
-            let start_byte = (start_sample * 2).min(pcm_len);
-            let end_byte = (end_sample * 2).min(pcm_len);
-            if end_byte <= start_byte {
-                continue;
-            }
-            let slice_len = (end_byte - start_byte) as usize;
-            let mut pcm_buf = vec![0u8; slice_len];
-            pcm_file
-                .seek(std::io::SeekFrom::Start(start_byte))
-                .await
-                .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
-            pcm_file
-                .read_exact(&mut pcm_buf)
-                .await
-                .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
-
-            let wav = pcm_bytes_to_wav(&pcm_buf, VAD_SAMPLE_RATE);
-            if wav.len() as u64 > UPLOAD_LIMIT {
-                continue;
-            }
-            let response = tokio::select! {
+            let child = cmd
+                .spawn()
+                .map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?;
+            let extract_output = tokio::select! {
                 biased;
                 _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
-                res = transcribe(&client, service, config, wav, "audio.wav", "audio/wav") => res?,
+                res = child.wait_with_output() => {
+                    res.map_err(|e| NimbusError::Internal(format!("音频提取失败：{e}")))?
+                }
             };
-            if response.get("segments").and_then(Value::as_array).is_some() {
-                segments.extend(chunk_segments(&response, start)?);
-            } else if let Some(text) = response.get("text").and_then(Value::as_str) {
-                segments.extend(split_segment_sentences(start, end, text));
+
+            let pcm_len = tokio::fs::metadata(&pcm_path).await.map(|m| m.len()).unwrap_or(0);
+            if !extract_output.status.success() || pcm_len < (VAD_BYTES_PER_SEC / 4) as u64 {
+                let _ = tokio::fs::remove_file(&pcm_path).await;
+                if !all_segments.is_empty() || win_start > start_offset {
+                    if dynamic_eof && !is_backfill && start_offset > 1.0 && dynamic_backfill.is_empty() {
+                        let mut b = 0.0;
+                        while b + 0.5 < start_offset {
+                            let e = (b + STREAM_WINDOW_SEC).min(start_offset);
+                            dynamic_backfill.push((b, e - b));
+                            b = e;
+                        }
+                        dynamic_backfill.reverse();
+                        continue;
+                    }
+                    if !is_backfill {
+                        break;
+                    }
+                    continue;
+                }
+                let err_msg = String::from_utf8_lossy(&extract_output.stderr);
+                return Err(NimbusError::Internal(format!("音频提取失败：{err_msg}")));
+            }
+
+            let win_actual_dur = pcm_len as f64 / VAD_BYTES_PER_SEC as f64;
+            let stderr_text = String::from_utf8_lossy(&extract_output.stderr);
+            let silences = parse_silence_intervals(&stderr_text, win_actual_dur);
+            let intervals = speech_intervals_from_silences(&silences, win_actual_dur);
+
+            if !intervals.is_empty() {
+                let mut pcm_file = tokio::fs::File::open(&pcm_path)
+                    .await
+                    .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+                let total_intervals = intervals.len();
+                let mut pending_batch: Vec<SubtitleSegment> = Vec::new();
+
+                for (idx, (seg_start, seg_end)) in intervals.into_iter().enumerate() {
+                    if *cancel_rx.borrow() {
+                        let _ = tokio::fs::remove_file(&pcm_path).await;
+                        return Err(cancel_error());
+                    }
+                    if auto_mode && state.player.current_file_id().as_deref() != Some(file_id) {
+                        break;
+                    }
+                    let start_sample = (seg_start * f64::from(VAD_SAMPLE_RATE)).floor().max(0.0) as u64;
+                    let end_sample = (seg_end * f64::from(VAD_SAMPLE_RATE)).ceil().max(0.0) as u64;
+                    let start_byte = (start_sample * 2).min(pcm_len);
+                    let end_byte = (end_sample * 2).min(pcm_len);
+                    if end_byte <= start_byte {
+                        continue;
+                    }
+                    let mut pcm_buf = vec![0u8; (end_byte - start_byte) as usize];
+                    pcm_file
+                        .seek(std::io::SeekFrom::Start(start_byte))
+                        .await
+                        .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+                    pcm_file
+                        .read_exact(&mut pcm_buf)
+                        .await
+                        .map_err(|e| NimbusError::Internal(format!("读取音频失败：{e}")))?;
+
+                    let wav = pcm_bytes_to_wav(&pcm_buf, VAD_SAMPLE_RATE);
+                    if wav.len() as u64 > UPLOAD_LIMIT {
+                        continue;
+                    }
+                    let response = tokio::select! {
+                        biased;
+                        _ = wait_cancel(cancel_rx) => {
+                            let _ = tokio::fs::remove_file(&pcm_path).await;
+                            return Err(cancel_error());
+                        }
+                        res = transcribe(&client, service, config, wav, "audio.wav", "audio/wav") => res?,
+                    };
+                    if response.get("segments").and_then(Value::as_array).is_some() {
+                        pending_batch.extend(chunk_segments(&response, win_start + seg_start)?);
+                    } else if let Some(text) = response.get("text").and_then(Value::as_str) {
+                        pending_batch.extend(split_segment_sentences(
+                            win_start + seg_start,
+                            win_start + seg_end,
+                            text,
+                        ));
+                    }
+
+                    let should_flush = pending_batch.len() >= VAD_FLUSH_EVERY
+                        || idx + 1 == total_intervals;
+                    if should_flush && !pending_batch.is_empty() {
+                        if translate {
+                            let strict = all_segments.is_empty();
+                            translate_segments_in_place(
+                                &client,
+                                service,
+                                api_key,
+                                &mut pending_batch,
+                                cancel_rx,
+                                strict,
+                            )
+                            .await?;
+                        }
+                        all_segments.append(&mut pending_batch);
+                        let applied = flush_srt_to_player(
+                            file_id,
+                            &srt_path,
+                            &mut all_segments,
+                            &config.mode,
+                            state,
+                            app_handle,
+                            &mut first_attach,
+                        )
+                        .await?;
+                        applied_any |= applied;
+                        let sub_pct = (pct_base
+                            + (pct_span * (idx + 1) as u32 / total_intervals as u32))
+                            .min(96);
+                        emit_progress(
+                            "transcribing",
+                            sub_pct,
+                            &format!("已实时加载 {} 条字幕，边播边生成中…", all_segments.len()),
+                        );
+                    }
+                }
+            }
+            let _ = tokio::fs::remove_file(&pcm_path).await;
+            if dynamic_eof && !is_backfill && win_actual_dur + 1.0 < win_dur {
+                if start_offset > 1.0 && dynamic_backfill.is_empty() {
+                    let mut b = 0.0;
+                    while b + 0.5 < start_offset {
+                        let e = (b + STREAM_WINDOW_SEC).min(start_offset);
+                        dynamic_backfill.push((b, e - b));
+                        b = e;
+                    }
+                    dynamic_backfill.reverse();
+                    continue;
+                }
+                break;
             }
         }
     }
 
-    if segments.is_empty() {
+    if all_segments.is_empty() {
         return Err(NimbusError::Internal(
             "未能从音频中识别到有效字幕文本".into(),
         ));
     }
 
-    // 3. Translate with the service's chat model when a Chinese track is requested
-    if translate {
-        let api_key = config.api_key.trim();
-        let batches = segments.len().div_ceil(TRANSLATION_BATCH);
-        for (index, chunk) in segments.chunks_mut(TRANSLATION_BATCH).enumerate() {
-            if *cancel_rx.borrow() {
-                return Err(cancel_error());
-            }
-            let message = if batches > 1 {
-                format!("正在进行智能中文翻译（{}/{}）...", index + 1, batches)
-            } else {
-                "正在进行智能中文翻译...".to_owned()
-            };
-            emit_progress("translating", 75 + (15 * index / batches) as u32, &message);
-            let lines: Vec<String> = chunk.iter().map(|s| s.text.clone()).collect();
-            // One retry: a model now and then merges or splits a line.
-            let mut translated = tokio::select! {
-                biased;
-                _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
-                res = translate_batch(&client, service, api_key, &lines) => res,
-            };
-            if translated.is_err() {
-                translated = tokio::select! {
-                    biased;
-                    _ = wait_cancel(cancel_rx) => return Err(cancel_error()),
-                    res = translate_batch(&client, service, api_key, &lines) => res,
-                };
-            }
-            match translated {
-                Ok(translated) => {
-                    for (seg, trans) in chunk.iter_mut().zip(translated) {
-                        seg.translation = Some(trans);
-                    }
-                }
-                Err(reason) => {
-                    return Err(NimbusError::Validation(format!(
-                        "字幕翻译未全部完成（{reason}），原有字幕未覆盖，请检查翻译服务后重试"
-                    )));
-                }
-            }
-        }
-    }
-
-    // 4. Generate SRT and Save
-    emit_progress("saving", 90, "正在构建时间轴并装载字幕...");
-
-    let srt_content = build_srt_content(&segments, &config.mode);
-    validate_file_id(file_id)?;
-    let srt_path = get_subtitles_dir().join(format!("{file_id}.srt"));
-    tokio::fs::write(&srt_path, srt_content)
-        .await
-        .map_err(|e| NimbusError::Internal(format!("写入字幕文件失败：{e}")))?;
-
-    // 5. Mount onto player
-    let srt_str = srt_path.to_string_lossy().to_string();
-    let applied = state
-        .player
-        .add_subtitle_for_file(file_id, &srt_str)
-        .await?;
-    let snapshot = state.player.status().await;
-    let _ = app_handle.emit("nimbus-player-state", &snapshot);
+    // Final flush to ensure sorted SRT is persisted and mounted.
+    let final_applied = flush_srt_to_player(
+        file_id,
+        &srt_path,
+        &mut all_segments,
+        &config.mode,
+        state,
+        app_handle,
+        &mut first_attach,
+    )
+    .await?;
+    applied_any |= final_applied;
 
     emit_progress(
         "completed",
         100,
-        if applied {
-            "AI 字幕已生成并加载"
+        if applied_any {
+            "AI 字幕已全部生成并加载"
         } else {
             "AI 字幕已保存，当前播放文件已切换"
         },
@@ -1509,9 +1819,9 @@ async fn generate_with_input(
 
     Ok(SubtitleResult {
         file_id: file_id.to_owned(),
-        srt_path: srt_str,
-        segment_count: segments.len(),
-        applied,
+        srt_path: srt_path.to_string_lossy().to_string(),
+        segment_count: all_segments.len(),
+        applied: applied_any,
     })
 }
 
@@ -1561,6 +1871,7 @@ mod regression_tests {
             language: "ja".into(),
             custom_base_url: " https://api.example.com/v1/audio/transcriptions ".into(),
             custom_model: " whisper-1 ".into(),
+            auto_generate: false,
         };
         save_settings_to(&path, &saved).unwrap();
         let loaded = load_settings_from(&path);
@@ -1570,6 +1881,7 @@ mod regression_tests {
         assert_eq!(loaded.language, "ja");
         assert_eq!(loaded.custom_base_url, "https://api.example.com/v1/audio/transcriptions");
         assert_eq!(loaded.custom_model, "whisper-1");
+        assert!(!loaded.auto_generate);
 
         let invalid = AiSubtitleSettingsFile {
             provider: "unknown".into(),
@@ -1578,6 +1890,7 @@ mod regression_tests {
             language: "  ".into(),
             custom_base_url: "".into(),
             custom_model: "".into(),
+            auto_generate: true,
         };
         save_settings_to(&path, &invalid).unwrap();
         assert_eq!(load_settings_from(&path), AiSubtitleSettingsFile::default());
@@ -1806,5 +2119,29 @@ mod regression_tests {
         assert!((long[0].end - 15.0).abs() < 1e-6);
         assert!((long[1].start - 15.0).abs() < 1e-6);
         assert!((long[1].end - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stream_windows_prioritize_playhead_and_backfill_head() {
+        // Mid-film playhead at 180s on a 400s video: first 60s at 180..240, then 240..360, 360..400,
+        // then backfill 0..120 and 120..180.
+        let windows = build_stream_windows(180.0, Some(400.0), false);
+        assert_eq!(
+            windows,
+            vec![
+                (180.0, 60.0),
+                (240.0, 120.0),
+                (360.0, 40.0),
+                (0.0, 120.0),
+                (120.0, 60.0),
+            ]
+        );
+
+        // Preview caps at 300s from start without backfill.
+        let preview = build_stream_windows(0.0, Some(1800.0), true);
+        assert_eq!(preview, vec![(0.0, 60.0), (60.0, 120.0), (180.0, 120.0)]);
+
+        // Unknown duration in full mode returns empty vec to signal dynamic EOF streaming.
+        assert!(build_stream_windows(0.0, None, false).is_empty());
     }
 }

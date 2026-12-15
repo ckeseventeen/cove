@@ -26,8 +26,9 @@ export function AiSubtitleSettingsSheet({ onClose, onSaved }: Props) {
   const [loaded, setLoaded] = useState<AiSubtitleSettings | null>(null);
   const [provider, setProvider] = useState<AiProvider>("siliconflow");
   const [mode, setMode] = useState<Mode>("translate_zh");
-  const [scope, setScope] = useState<Scope>("preview");
+  const [scope, setScope] = useState<Scope>("full");
   const [language, setLanguage] = useState("auto");
+  const [autoGenerate, setAutoGenerate] = useState(true);
   const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [customModel, setCustomModel] = useState("");
   const [keyInputs, setKeyInputs] = useState<Partial<Record<AiProvider, string>>>({});
@@ -45,6 +46,7 @@ export function AiSubtitleSettingsSheet({ onClose, onSaved }: Props) {
         setMode(settings.mode);
         setScope(settings.scope);
         setLanguage(settings.language || "auto");
+        setAutoGenerate(settings.autoGenerate ?? true);
         setCustomBaseUrl(settings.customBaseUrl);
         setCustomModel(settings.customModel);
       })
@@ -73,6 +75,7 @@ export function AiSubtitleSettingsSheet({ onClose, onSaved }: Props) {
       mode,
       scope,
       language,
+      autoGenerate,
       customBaseUrl: customBaseUrl.trim(),
       customModel: customModel.trim(),
       ...(Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
@@ -101,7 +104,7 @@ export function AiSubtitleSettingsSheet({ onClose, onSaved }: Props) {
             <h2 className="sheet-title" id="ai-subtitle-settings-title">
               智能字幕设置
             </h2>
-            <p className="sheet-subtitle">统一管理识别服务、各平台 API 密钥与默认字幕偏好。</p>
+            <p className="sheet-subtitle">统一管理识别服务、各平台 API 密钥与边播边生成偏好。</p>
           </div>
         </div>
         <div className="sheet-body">
@@ -142,10 +145,23 @@ export function AiSubtitleSettingsSheet({ onClose, onSaved }: Props) {
               value={scope}
               onChange={setScope}
               options={[
-                { value: "preview", label: "前 5 分钟" },
-                { value: "full", label: "整部影片" },
+                { value: "full", label: "边播边生成（整部）" },
+                { value: "preview", label: "仅前 5 分钟" },
               ]}
             />
+            <label className="top">无感自动生成</label>
+            <div className="form-stack">
+              <Segmented<"on" | "off">
+                ariaLabel="播放时自动无感生成字幕"
+                value={autoGenerate ? "on" : "off"}
+                onChange={(v) => setAutoGenerate(v === "on")}
+                options={[
+                  { value: "on", label: "开启" },
+                  { value: "off", label: "关闭" },
+                ]}
+              />
+              <span className="secondary form-hint">播放无中文字幕的视频时，自动按当前进度流式生成并实时加载字幕</span>
+            </div>
             {provider === "custom" && (
               <>
                 <label htmlFor="ai-settings-url">自定义接口</label>

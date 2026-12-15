@@ -44,8 +44,9 @@ export function AiSubtitlesSheet({
   const [baseUrl, setBaseUrl] = useState("");
   const [model, setModel] = useState("");
   const [mode, setMode] = useState<Mode>("translate_zh");
-  const [scope, setScope] = useState<Scope>("preview");
+  const [scope, setScope] = useState<Scope>("full");
   const [language, setLanguage] = useState("auto");
+  const [autoGenerate, setAutoGenerate] = useState(true);
   const [cancelling, setCancelling] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -73,6 +74,7 @@ export function AiSubtitlesSheet({
       setMode(settings.mode);
       setScope(settings.scope);
       setLanguage(settings.language || "auto");
+      setAutoGenerate(settings.autoGenerate ?? true);
       setBaseUrl(settings.customBaseUrl);
       setModel(settings.customModel);
       setSavedKeys(settings.savedKeys);
@@ -100,6 +102,7 @@ export function AiSubtitlesSheet({
         mode,
         scope,
         language,
+        autoGenerate,
         ...(provider === "custom" ? { customBaseUrl: baseUrl.trim(), customModel: model.trim() } : {}),
         ...(trimmedKey ? { apiKeys: { [provider]: trimmedKey } } : {}),
       });
@@ -108,19 +111,16 @@ export function AiSubtitlesSheet({
     } catch {
       // Saving defaults/key may fail outside Tauri preview; still attempt generation or surface backend error.
     }
-    try {
-      await onStart(file.id, {
-        provider,
-        apiKey: trimmedKey,
-        baseUrl: aiEndpoint(provider, baseUrl),
-        model: provider === "custom" ? model.trim() || undefined : selected.model,
-        mode,
-        scope,
-        language,
-      });
-    } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : String(cause));
-    }
+    void onStart(file.id, {
+      provider,
+      apiKey: trimmedKey,
+      baseUrl: aiEndpoint(provider, baseUrl),
+      model: provider === "custom" ? model.trim() || undefined : selected.model,
+      mode,
+      scope,
+      language,
+    }).catch(() => undefined);
+    onClose();
   };
 
   const handleCancel = async () => {
@@ -160,7 +160,7 @@ export function AiSubtitlesSheet({
           <h2 className="sheet-title" id="ai-subtitles-title">
             生成 AI 字幕
           </h2>
-          <p className="sheet-subtitle">{cached ? "这个视频已有生成的字幕，可以重新生成或清除缓存。" : "识别对白并生成字幕文件，支持关闭弹窗在后台继续。"}</p>
+          <p className="sheet-subtitle">{cached ? "这个视频已有生成的字幕，可以重新生成或清除缓存。" : "按当前播放进度边播边生成并实时加载，无需等待整部完成。"}</p>
         </div>
       </div>
       <div className="sheet-body">
@@ -231,8 +231,18 @@ export function AiSubtitlesSheet({
             value={scope}
             onChange={setScope}
             options={[
-              { value: "preview", label: "前 5 分钟" },
-              { value: "full", label: "整部影片" },
+              { value: "full", label: "边播边生成（整部）" },
+              { value: "preview", label: "仅前 5 分钟" },
+            ]}
+          />
+          <label>无感自动生成</label>
+          <Segmented<"on" | "off">
+            ariaLabel="播放无字幕视频时自动生成"
+            value={autoGenerate ? "on" : "off"}
+            onChange={(v) => setAutoGenerate(v === "on")}
+            options={[
+              { value: "on", label: "开启" },
+              { value: "off", label: "关闭" },
             ]}
           />
         </div>
