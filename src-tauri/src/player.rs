@@ -81,6 +81,8 @@ mod native {
         false
     }
 
+    pub fn sync_menu(_window: &WebviewWindow, _video: bool) {}
+
     pub fn is_floating() -> bool {
         false
     }
@@ -103,7 +105,9 @@ mod native {
     }
 }
 
-pub use native::{attach_controls_window, detach_controls_window, is_available, is_floating, set_floating};
+pub use native::{attach_controls_window, detach_controls_window, is_available, is_floating, set_floating, sync_menu};
+#[cfg(windows)]
+pub use native::show_owner_active;
 use native::{ipc_connect, runtime_dir, IpcStream};
 
 /// mpv's settings on every system; each adds where it draws, its control channel and its log.
