@@ -266,19 +266,9 @@ function MovieCard({
   const started = progress.watched.size > 0 || progress.partial.size > 0;
   const inOrder = work.isSeries ? uniqueEpisodes(work.files) : work.files;
   return (
-    <div
+    <article
       ref={card}
       className="poster"
-      role="button"
-      tabIndex={0}
-      aria-label={`${title}，${subtitle}`}
-      onClick={onOpen}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onOpen();
-        }
-      }}
       onContextMenu={(event) =>
         void showContextMenu(event, [
           { label: progress.next ? "继续播放" : work.isSeries ? "播放第一集" : "播放", action: play },
@@ -299,42 +289,44 @@ function MovieCard({
       }
     >
       <div className={`poster-art ${metadata?.posterUrl ? "has-image" : ""}`}>
-        {metadata?.posterUrl ? (
-          <img src={metadata.posterUrl} alt="" loading="lazy" draggable={false} />
-        ) : (
-          <span className="poster-fallback">
-            <Film size={22} strokeWidth={1.4} />
-            <span>{work.title}</span>
-          </span>
-        )}
-        {progress.done ? (
-          <span className="poster-watched" title={work.isSeries ? "已看完" : "已看过"}>
-            <Check size={12} strokeWidth={3} />
-          </span>
-        ) : (
-          progress.fraction > 0 && (
-            <span className="poster-progress" aria-hidden="true">
-              <span style={{ width: `${Math.max(4, progress.fraction * 100)}%` }} />
+        <button type="button" className="poster-hit" aria-label={`${title}，${subtitle}`} onClick={onOpen}>
+          {metadata?.posterUrl ? (
+            <img src={metadata.posterUrl} alt="" loading="lazy" draggable={false} />
+          ) : (
+            <span className="poster-fallback">
+              <Film size={22} strokeWidth={1.4} />
+              <span>{work.title}</span>
             </span>
-          )
-        )}
+          )}
+          {progress.done ? (
+            <span className="poster-watched" title={work.isSeries ? "已看完" : "已看过"}>
+              <Check size={12} strokeWidth={3} />
+            </span>
+          ) : (
+            progress.fraction > 0 && (
+              <span className="poster-progress" aria-hidden="true">
+                <span style={{ width: `${Math.max(4, progress.fraction * 100)}%` }} />
+              </span>
+            )
+          )}
+        </button>
         <button
+          type="button"
           className={`poster-play ${opening ? "busy" : ""}`}
           aria-label={`播放 ${title}`}
           title="播放"
           tabIndex={-1}
-          onClick={(event) => {
-            event.stopPropagation();
-            play();
-          }}
+          onClick={play}
         >
           {opening ? <LoaderCircle className="spin" size={20} /> : <Play size={20} fill="currentColor" strokeWidth={0} />}
         </button>
       </div>
-      <div className="poster-title truncate" title={title}>
-        {title}
-      </div>
-      <div className={`poster-subtitle truncate ${status && !progress.done ? "in-progress" : ""}`}>{subtitle}</div>
-    </div>
+      <button type="button" className="poster-caption" tabIndex={-1} onClick={onOpen}>
+        <div className="poster-title truncate" title={title}>
+          {title}
+        </div>
+        <div className={`poster-subtitle truncate ${status && !progress.done ? "in-progress" : ""}`}>{subtitle}</div>
+      </button>
+    </article>
   );
 }

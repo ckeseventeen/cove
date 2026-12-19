@@ -28,7 +28,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         }),
     )?;
     let settings = item("cove.settings", "设置…", Some("CmdOrCtrl+,"))?;
-    let quit = PredefinedMenuItem::quit(app, Some(if MAC { "退出 Cove" } else { "退出" }))?;
+    // Windows quits through Cove, which ends libmpv first (lib.rs `quit`); the system item would
+    // end the event loop with it still running.
+    let quit: Box<dyn IsMenuItem<Wry>> = if MAC {
+        Box::new(PredefinedMenuItem::quit(app, Some("退出 Cove"))?)
+    } else {
+        Box::new(item("cove.quit", "退出", Some("Ctrl+Q"))?)
+    };
+    let quit = quit.as_ref();
 
     let add_storage = item("cove.add-storage", "添加存储…", Some("CmdOrCtrl+N"))?;
     let new_folder = item("cove.new-folder", "新建文件夹", Some("Shift+CmdOrCtrl+N"))?;
@@ -42,14 +49,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             app,
             "文件",
             true,
-            &[&add_storage, &new_folder, &new_playlist, &separator()?, &settings, &separator()?, &quit],
+            &[&add_storage, &new_folder, &new_playlist, &separator()?, &settings, &separator()?, quit],
         )?
     };
 
     let undo = PredefinedMenuItem::undo(app, Some("撤销"))?;
     let redo = PredefinedMenuItem::redo(app, Some("重做"))?;
     let cut = PredefinedMenuItem::cut(app, Some("剪切"))?;
-    let copy = PredefinedMenuItem::copy(app, Some("拷贝"))?;
+    let copy = PredefinedMenuItem::copy(app, Some(if MAC { "拷贝" } else { "复制" }))?;
     let paste = PredefinedMenuItem::paste(app, Some("粘贴"))?;
     let select_all = PredefinedMenuItem::select_all(app, Some("全选"))?;
     let find = item("cove.find", "查找", Some("CmdOrCtrl+F"))?;
@@ -87,11 +94,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let fullscreen: Box<dyn IsMenuItem<Wry>> = if MAC {
         Box::new(PredefinedMenuItem::fullscreen(app, Some("进入全屏幕"))?)
     } else {
-        Box::new(item("cove.fullscreen", "全屏幕", Some("F11"))?)
+        Box::new(item("cove.fullscreen", "全屏", Some("F11"))?)
     };
     let view_menu = Submenu::with_items(
         app,
-        "显示",
+        if MAC { "显示" } else { "查看" },
         true,
         &[
             &home,
@@ -179,7 +186,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &hide_others,
             &show_all,
             &separator()?,
-            &quit,
+            quit,
         ],
     )?;
     let items: [&dyn IsMenuItem<Wry>; 7] = [
@@ -200,6 +207,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     Ok(menu)
 }
 
+/// A menu shortcut pressed in the library window on Windows: WebView2 keeps the keyboard while
+/// the page has focus, so the menu bar never sees it and the page sends it here instead
+/// (`windowsMenuShortcut` in src/lib/platform.ts). Runs as if the item had been clicked.
+#[tauri::command]
+pub fn menu_shortcut(id: String, app: AppHandle) {
+    handle(&app, &id);
+}
+
 /// Route menu clicks to the web UI; window-level actions are handled natively.
 pub fn handle(app: &AppHandle, id: &str) {
     if !id.starts_with("cove.") {
@@ -214,6 +229,11 @@ pub fn handle(app: &AppHandle, id: &str) {
     };
     if let Some(direction) = zoom {
         crate::ui_zoom::step(app, direction);
+        return;
+    }
+    if id == "cove.quit" {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { crate::quit(&app).await });
         return;
     }
     if id == "cove.fullscreen" {

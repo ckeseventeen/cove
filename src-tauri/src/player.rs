@@ -81,6 +81,8 @@ mod native {
         false
     }
 
+    pub fn sync_menu(_window: &WebviewWindow, _video: bool) {}
+
     pub fn is_floating() -> bool {
         false
     }
@@ -103,7 +105,9 @@ mod native {
     }
 }
 
-pub use native::{attach_controls_window, detach_controls_window, is_available, is_floating, set_floating};
+pub use native::{attach_controls_window, detach_controls_window, is_available, is_floating, set_floating, sync_menu};
+#[cfg(windows)]
+pub use native::{end_process, show_owner_active};
 use native::{ipc_connect, runtime_dir, IpcStream};
 
 /// mpv's settings on every system; each adds where it draws, its control channel and its log.
@@ -242,6 +246,49 @@ impl PlayerController {
         }
         self.send_subtitle(path, Some("AI 字幕")).await?;
         Ok(true)
+    }
+
+    /// Hot-reload an already-mounted AI subtitle file in place via `sub-reload`, or attach
+    /// and select it the first time, so streaming subtitle updates appear without flicker.
+    pub async fn sync_subtitle_for_file(&self, file_id: &str, path: &str) -> Result<bool> {
+        let _permit = self.gate.lock().await;
+        if self.current_file_id().as_deref() != Some(file_id) {
+            return Ok(false);
+        }
+        let socket = self.socket_path.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let tracks = query(&socket, "track-list").unwrap_or_default();
+            let existing = subtitle_tracks_from(&tracks, &path);
+            if let Some(&id) = existing.first() {
+                if send(&socket, json!(["sub-reload", id])).is_ok() {
+                    return Ok(());
+                }
+                for track_id in existing {
+                    let _ = send(&socket, json!(["sub-remove", track_id]));
+                }
+            }
+            send(&socket, json!(["sub-add", path, "select", "AI 字幕"]))
+        })
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))??;
+        Ok(true)
+    }
+
+    /// Whether the currently playing video already has a subtitle track matching auto-AI needs
+    /// (any Chinese/AI track when Chinese output is wanted, or any track for original mode).
+    pub async fn has_subtitle_for_auto_ai(&self, file_id: &str, want_chinese: bool) -> bool {
+        let _permit = self.gate.lock().await;
+        if self.current_file_id().as_deref() != Some(file_id) {
+            return true;
+        }
+        let socket = self.socket_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let tracks = query(&socket, "track-list").unwrap_or_default();
+            has_matching_subtitle(&tracks, want_chinese)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub async fn remove_subtitle_by_path(&self, file_id: &str, path: &str) -> Result<bool> {
@@ -456,6 +503,30 @@ impl PlayerController {
         if let Some(view) = *self.native_view.lock() {
             let _ = window.run_on_main_thread(move || native::view_layout(view));
         }
+    }
+
+    /// End libmpv before Cove quits; if it does not end within a few seconds, Cove ends at once.
+    #[cfg(windows)]
+    pub async fn shutdown(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let Some(handle) = self.native_handle.lock().take() else {
+            return;
+        };
+        let view = self.native_view.lock().take();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || native::destroy_player(handle, view)),
+        )
+        .await;
+        if !matches!(ended, Ok(Ok(()))) {
+            native::end_process();
+        }
+    }
+
+    /// Whether libmpv was started and is still running (Windows quits end it first).
+    #[cfg(windows)]
+    pub fn is_started(&self) -> bool {
+        self.native_handle.lock().is_some()
     }
 
     /// Tear down libmpv and remove the IPC socket when the app exits so resources do not leak.
@@ -711,6 +782,44 @@ fn subtitle_tracks_from(tracks: &Value, file: &str) -> Vec<i64> {
         .filter(|track| track.get("external-filename").and_then(Value::as_str) == Some(file))
         .filter_map(|track| track.get("id").and_then(Value::as_i64))
         .collect()
+}
+
+fn has_matching_subtitle(tracks: &Value, want_chinese: bool) -> bool {
+    let subs = tracks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|track| track.get("type").and_then(Value::as_str) == Some("sub"));
+    if !want_chinese {
+        return subs.into_iter().next().is_some();
+    }
+    let is_chinese_lang = |code: &str| {
+        let code = code.to_ascii_lowercase();
+        ["chi", "zho", "zh", "chs", "cht", "sc", "tc"]
+            .iter()
+            .any(|prefix| code == *prefix || code.starts_with(&format!("{prefix}-")))
+    };
+    let is_chinese_title = |title: &str| {
+        let lower = title.to_ascii_lowercase();
+        title.contains('中')
+            || title.contains('简')
+            || title.contains('繁')
+            || title.contains("双语")
+            || title.contains("AI 字幕")
+            || lower.contains("chinese")
+            || lower.contains("chs")
+            || lower.contains("cht")
+    };
+    subs.into_iter().any(|track| {
+        track
+            .get("lang")
+            .and_then(Value::as_str)
+            .is_some_and(is_chinese_lang)
+            || track
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(is_chinese_title)
+    })
 }
 fn empty_status() -> PlayerStatus {
     PlayerStatus {

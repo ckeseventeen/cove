@@ -42,6 +42,7 @@ import {
   unmuteVolume,
 } from "../lib/playback";
 import { Slider } from "../ui/controls";
+import { MenuHost } from "../ui/MenuHost";
 import { isModalOpen, useTopmostEscape } from "../ui/Sheet";
 import { AiSubtitlesSheet } from "./AiSubtitlesSheet";
 import { EMPTY_STATUS } from "./statusStore";
@@ -256,6 +257,35 @@ function SubtitlePanel({
   );
 }
 
+/** Playback speed selector popover above the HUD, matching EpisodePanel and SubtitlePanel. */
+function SpeedPanel({
+  speed,
+  onSelect,
+  onClose,
+}: {
+  speed: number;
+  onSelect: (speed: number) => void;
+  onClose: () => void;
+}) {
+  useTopmostEscape(true, onClose);
+  const current = speed || 1;
+  return (
+    <div className="episode-panel speed-panel" role="dialog" aria-label="播放速度">
+      <div className="episode-header">
+        <strong>播放速度</strong>
+        <span className="tabular">{formatSpeed(current)}</span>
+      </div>
+      <div className="episode-list">
+        {SPEEDS.map((value) => (
+          <button key={value} type="button" aria-current={Math.abs(current - value) < 0.01} onClick={() => onSelect(value)}>
+            <span className="tabular">{value === 1 ? "正常速度" : formatSpeed(value)}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** Transparent window that floats QuickTime-style controls over the native libmpv view. */
 export function VideoOverlay() {
   const [current, setCurrent] = useState<MediaFile | null>(null);
@@ -270,6 +300,7 @@ export function VideoOverlay() {
   const [switching, setSwitching] = useState(false);
   const [visible, setVisible] = useState(true);
   const [aiOpen, setAiOpen] = useState(false);
+  const [speedOpen, setSpeedOpen] = useState(false);
   const [subtitlesOpen, setSubtitlesOpen] = useState(false);
   const [episodesOpen, setEpisodesOpen] = useState(false);
   // The floating mini-player (a small window above other apps), as the native side reports it.
@@ -290,15 +321,6 @@ export function VideoOverlay() {
     window.clearTimeout(flashTimer.current);
     flashTimer.current = window.setTimeout(() => setSpeedFlash(null), 900);
   };
-  const speedMenu = (event: React.MouseEvent) =>
-    void showContextMenu(
-      event,
-      SPEEDS.map((speed) => ({
-        label: speed === 1 ? "正常速度" : formatSpeed(speed),
-        checked: Math.abs(latest.current.status.speed - speed) < 0.01,
-        action: () => void controlPlayer("speed", speed),
-      })),
-    );
   useEffect(() => onPlayerFloating(setFloating), []);
   const toggleFloating = () => void controlPlayer(floating ? "unfloat" : "float");
   const [cachedSrt, setCachedSrt] = useState<string | null>(null);
@@ -319,6 +341,13 @@ export function VideoOverlay() {
           delete copy[next.fileId];
           return copy;
         });
+        if (next.stage === "completed" && currentId.current === next.fileId) {
+          void getCachedAiSubtitles(next.fileId)
+            .then((path) => {
+              if (currentId.current === next.fileId) setCachedSrt(path);
+            })
+            .catch(() => undefined);
+        }
         if (next.stage === "cancelled") {
           setAiErrors((prev) => {
             if (!prev[next.fileId]) return prev;
@@ -512,7 +541,7 @@ export function VideoOverlay() {
     const reveal = () => {
       setVisible(true);
       window.clearTimeout(hideTimer.current);
-      if (!aiOpen && !episodesOpen && !subtitlesOpen && !status.paused && !status.eofReached && !interacting) {
+      if (!aiOpen && !speedOpen && !episodesOpen && !subtitlesOpen && !status.paused && !status.eofReached && !interacting) {
         hideTimer.current = window.setTimeout(() => setVisible(false), 3000);
       }
     };
@@ -526,7 +555,7 @@ export function VideoOverlay() {
       window.removeEventListener("keydown", reveal);
       window.clearTimeout(hideTimer.current);
     };
-  }, [aiOpen, episodesOpen, subtitlesOpen, status.paused, status.eofReached, interacting]);
+  }, [aiOpen, speedOpen, episodesOpen, subtitlesOpen, status.paused, status.eofReached, interacting]);
 
   const switchEpisode = async (file: MediaFile) => {
     if (switching) return;
@@ -690,7 +719,7 @@ export function VideoOverlay() {
         submenu: SPEEDS.map((speed) => ({
           label: speed === 1 ? "正常速度" : formatSpeed(speed),
           checked: Math.abs(status.speed - speed) < 0.01,
-          action: () => void controlPlayer("speed", speed),
+          action: () => changeSpeed(speed),
         })),
       },
       ...(audioTracks.length > 1
@@ -718,6 +747,7 @@ export function VideoOverlay() {
           {
             label: "字幕偏移与字号…",
             action: () => {
+              setSpeedOpen(false);
               setEpisodesOpen(false);
               setSubtitlesOpen(true);
             },
@@ -747,9 +777,10 @@ export function VideoOverlay() {
         aria-hidden="true"
         onClick={(event) => {
           // The first click outside an open HUD popover only closes it.
-          if (episodesOpen || subtitlesOpen) {
+          if (episodesOpen || subtitlesOpen || speedOpen) {
             setEpisodesOpen(false);
             setSubtitlesOpen(false);
+            setSpeedOpen(false);
             return;
           }
           if (event.detail === 1) {
@@ -820,10 +851,15 @@ export function VideoOverlay() {
           </div>
           <div className="hud-group end">
             <button
-              className={`hud-text-button speed ${Math.abs(status.speed - 1) > 0.01 ? "active" : ""}`}
+              className={`hud-text-button speed ${speedOpen || Math.abs(status.speed - 1) > 0.01 ? "active" : ""}`}
+              aria-expanded={speedOpen}
               title="播放速度（[ 减慢，] 加快，\ 恢复）"
               aria-label={`播放速度 ${formatSpeed(status.speed)}`}
-              onClick={speedMenu}
+              onClick={() => {
+                setEpisodesOpen(false);
+                setSubtitlesOpen(false);
+                setSpeedOpen((open) => !open);
+              }}
             >
               {formatSpeed(status.speed || 1)}
             </button>
@@ -833,6 +869,7 @@ export function VideoOverlay() {
               aria-label={currentAiJob ? `字幕生成中 ${currentAiJob.percent}%` : "字幕设置"}
               title={currentAiJob ? `${currentAiJob.message}（${currentAiJob.percent}%）` : "字幕轨道、偏移、大小与 AI 字幕"}
               onClick={() => {
+                setSpeedOpen(false);
                 setEpisodesOpen(false);
                 setSubtitlesOpen((open) => !open);
               }}
@@ -846,6 +883,7 @@ export function VideoOverlay() {
                 aria-expanded={episodesOpen}
                 title={isSeries ? "选集" : "同一文件夹中的视频"}
                 onClick={() => {
+                  setSpeedOpen(false);
                   setSubtitlesOpen(false);
                   setEpisodesOpen((open) => !open);
                 }}
@@ -878,6 +916,17 @@ export function VideoOverlay() {
           <span className="tabular">-{formatClock(Math.max(0, status.duration - status.position))}</span>
         </div>
       </section>
+
+      {speedOpen && (
+        <SpeedPanel
+          speed={status.speed}
+          onClose={() => setSpeedOpen(false)}
+          onSelect={(speed) => {
+            changeSpeed(speed);
+            setSpeedOpen(false);
+          }}
+        />
+      )}
 
       {episodesOpen && queue.length > 1 && (
         <EpisodePanel
@@ -927,6 +976,7 @@ export function VideoOverlay() {
           onDelete={deleteAi}
         />
       )}
+      <MenuHost />
     </main>
   );
 }

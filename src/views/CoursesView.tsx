@@ -28,7 +28,7 @@ export function CourseCover({ course, size = "large" }: { course: Course; size?:
   const hue = courseHue(course.title);
   return (
     <span className={`course-cover ${size}`} style={{ background: `linear-gradient(145deg, hsl(${hue} 52% 46%), hsl(${(hue + 40) % 360} 48% 30%))` }}>
-      <GraduationCap size={size === "large" ? 22 : 14} strokeWidth={1.7} />
+      <GraduationCap size={size === "large" ? 22 : 24} strokeWidth={1.7} />
       {size === "large" && <span className="course-cover-title">{course.title}</span>}
     </span>
   );
