@@ -69,6 +69,7 @@ const WINDOWS_MENU_KEYS: Record<string, string> = {
   "Ctrl+Up": "cove.volume-up",
   "Ctrl+Down": "cove.volume-down",
   "Ctrl+.": "cove.stop",
+  "Ctrl+Q": "cove.quit",
 };
 
 /** Keys by their place on the keyboard, so Shift or the layout does not change what they are. */

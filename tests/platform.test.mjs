@@ -42,6 +42,7 @@ test('Windows menu shortcuts are read from the key press', () => {
   assert.equal(press('BracketLeft', '['), 'cove.back');
   assert.equal(press('Equal', '='), 'cove.zoom-in');
   assert.equal(press('ArrowRight', 'ArrowRight'), 'cove.next');
+  assert.equal(press('KeyQ', 'q'), 'cove.quit');
   assert.equal(press('F11', 'F11', { ctrlKey: false }), 'cove.fullscreen');
   // Ctrl+Shift+= is "Ctrl++", which the page zooms itself; plain keys and Ctrl+C stay the page's.
   assert.equal(press('Equal', '+', { shiftKey: true }), undefined);
