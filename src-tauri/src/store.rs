@@ -9,6 +9,7 @@ use crate::{
 
 pub struct Store {
     connection: parking_lot::Mutex<Connection>,
+    reader: parking_lot::Mutex<Connection>,
 }
 
 impl Store {
@@ -249,8 +250,15 @@ impl Store {
             [crate::metadata::MOVIE_CACHE],
         )?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        let reader = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        reader.execute_batch("PRAGMA query_only = ON;")?;
         Ok(Self {
             connection: parking_lot::Mutex::new(connection),
+            reader: parking_lot::Mutex::new(reader),
         })
     }
 
@@ -264,7 +272,7 @@ impl Store {
     }
 
     pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "SELECT id, name, updated_at,
                COALESCE((SELECT group_concat(file_id, '|' ORDER BY position)
@@ -367,7 +375,7 @@ impl Store {
     }
 
     pub fn reading_progress(&self, doc_key: &str) -> Result<Option<ReadingProgress>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "SELECT doc_key, account_id, path, entry_id, name, size, page, page_count, updated_at
              FROM reading_progress WHERE doc_key = ?1",
@@ -377,7 +385,7 @@ impl Store {
     }
 
     pub fn list_reading_progress(&self, limit: usize) -> Result<Vec<ReadingProgress>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "SELECT doc_key, account_id, path, entry_id, name, size, page, page_count, updated_at
              FROM reading_progress WHERE account_id IN (SELECT id FROM accounts)
@@ -388,7 +396,7 @@ impl Store {
     }
 
     pub fn metadata_override(&self, file_id: &str) -> Result<Option<String>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement =
             connection.prepare("SELECT query FROM metadata_overrides WHERE file_id=?1")?;
         let mut rows = statement.query([file_id])?;
@@ -399,7 +407,7 @@ impl Store {
         Ok(())
     }
     pub fn list_metadata_overrides(&self) -> Result<std::collections::HashMap<String, String>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare("SELECT file_id, query FROM metadata_overrides")?;
         let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -408,7 +416,7 @@ impl Store {
     /// (finished episodes included, so it can offer the next one), and only the last few songs,
     /// so a long album cannot push the videos out.
     pub fn recent_playback(&self) -> Result<Vec<serde_json::Value>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "WITH saved AS (
                SELECT p.file_id, p.position_sec, p.duration_sec, p.updated_at,
@@ -424,7 +432,7 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
     pub fn cached_movies(&self) -> Result<std::collections::HashMap<String, serde_json::Value>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection
             .prepare("SELECT file_id,payload FROM metadata_cache WHERE kind = ?1")?;
         let rows = statement.query_map([crate::metadata::MOVIE_CACHE], |row| {
@@ -439,7 +447,7 @@ impl Store {
     }
     /// Every cached payload of one kind, by file.
     pub fn cached_payloads(&self, kind: &str) -> Result<Vec<(String, String)>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare("SELECT file_id, payload FROM metadata_cache WHERE kind = ?1")?;
         let rows = statement.query_map([kind], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -464,7 +472,7 @@ impl Store {
     }
 
     pub fn cached_metadata(&self, file_id: &str, kind: &str) -> Result<Option<String>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection
             .prepare("SELECT payload FROM metadata_cache WHERE file_id = ?1 AND kind = ?2 AND updated_at > unixepoch() - 604800")?;
         let mut rows = statement.query(params![file_id, kind])?;
@@ -488,7 +496,7 @@ impl Store {
         if file_ids.is_empty() {
             return Ok(None);
         }
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut best: Option<(i64, f64)> = None;
         for chunk in file_ids.chunks(500) {
             let placeholders = vec!["?"; chunk.len()].join(",");
@@ -511,7 +519,7 @@ impl Store {
     }
 
     pub fn playback_progress(&self, file_id: &str) -> Result<Option<(f64, f64)>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection
             .prepare("SELECT position_sec, speed FROM playback_progress WHERE file_id = ?1")?;
         let mut rows = statement.query([file_id])?;
@@ -583,7 +591,7 @@ impl Store {
     /// The songs of the smart playlists, by file id, in order: added in the last 30 days (newest
     /// first), the most played, and the most recently played. Only songs still in a music folder.
     pub fn smart_music_lists(&self) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let in_music = "EXISTS (SELECT 1 FROM source_files sf JOIN media_sources s ON s.id = sf.source_id
                          WHERE sf.file_id = f.id AND sf.present = 1 AND s.kind = 'music')";
         let ids = |sql: String| -> Result<Vec<String>> {
@@ -607,7 +615,7 @@ impl Store {
     }
 
     pub fn list_media_sources(&self) -> Result<Vec<MediaSource>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "SELECT id, account_id, kind, remote_root, label, last_scan_at
              FROM media_sources ORDER BY created_at",
@@ -642,7 +650,7 @@ impl Store {
     }
 
     pub fn get_media_source(&self, id: &str) -> Result<MediaSource> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         connection
             .query_row(
                 "SELECT id, account_id, kind, remote_root, label, last_scan_at FROM media_sources WHERE id = ?1",
@@ -667,7 +675,7 @@ impl Store {
 
     /// Paths of the files a source currently has, to tell what a rescan added or removed.
     pub fn source_file_paths(&self, source_id: &str) -> Result<std::collections::HashSet<String>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "SELECT f.remote_path FROM source_files sf JOIN media_files f ON f.id = sf.file_id
              WHERE sf.source_id = ?1 AND sf.present = 1",
@@ -677,7 +685,7 @@ impl Store {
     }
 
     pub fn has_source_file(&self, file_id: &str) -> Result<bool> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         Ok(connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM source_files WHERE file_id = ?1 AND present = 1)",
             [file_id],
@@ -705,19 +713,33 @@ impl Store {
                 [&source.id],
             )?;
         }
-        for file in files {
-            transaction.execute(
+        {
+            let mut upsert_file = transaction.prepare(
                 "INSERT INTO media_files (id,account_id,remote_path,cloud_path,display_name,size,etag,mime_type,scan_state,source_id,media_kind,added_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'ready',?9,?10,unixepoch())
                  ON CONFLICT(account_id,remote_path) DO UPDATE SET cloud_path=excluded.cloud_path,
                  display_name=excluded.display_name,size=excluded.size,etag=excluded.etag,mime_type=excluded.mime_type,scan_state='ready'",
-                params![file.id,file.account_id,file.remote_path,file.cloud_path,file.display_name,file.size,file.etag,file.mime_type,source.id,source.kind])?;
-            transaction.execute(
-                "INSERT INTO source_files(source_id,file_id,present)
-                SELECT ?1,id,1 FROM media_files WHERE account_id=?2 AND remote_path=?3
-                ON CONFLICT(source_id,file_id) DO UPDATE SET present=1",
-                params![source.id, file.account_id, file.remote_path],
             )?;
+            let mut upsert_source_file = transaction.prepare(
+                "INSERT INTO source_files(source_id,file_id,present)
+                 SELECT ?1,id,1 FROM media_files WHERE account_id=?2 AND remote_path=?3
+                 ON CONFLICT(source_id,file_id) DO UPDATE SET present=1",
+            )?;
+            for file in files {
+                upsert_file.execute(params![
+                    file.id,
+                    file.account_id,
+                    file.remote_path,
+                    file.cloud_path,
+                    file.display_name,
+                    file.size,
+                    file.etag,
+                    file.mime_type,
+                    source.id,
+                    source.kind
+                ])?;
+                upsert_source_file.execute(params![source.id, file.account_id, file.remote_path])?;
+            }
         }
         if complete {
             transaction.execute(
@@ -730,7 +752,7 @@ impl Store {
     }
 
     pub fn list_accounts(&self) -> Result<Vec<Account>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "SELECT id, provider, label, endpoint, username, status FROM accounts ORDER BY created_at DESC",
         )?;
@@ -766,7 +788,7 @@ impl Store {
     }
 
     pub fn get_account(&self, id: &str) -> Result<StoredAccount> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         connection
             .query_row(
                 "SELECT id, provider, label, endpoint, username, status, secret_ref FROM accounts WHERE id = ?1",
@@ -808,14 +830,14 @@ impl Store {
     }
 
     pub fn list_account_file_ids(&self, account_id: &str) -> Result<Vec<String>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare("SELECT id FROM media_files WHERE account_id = ?1")?;
         let rows = statement.query_map([account_id], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn list_media_files(&self) -> Result<Vec<MediaFile>> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         let mut statement = connection.prepare(
             "WITH active AS (
                SELECT sf.file_id,
@@ -859,7 +881,7 @@ impl Store {
     }
 
     pub fn get_media_file(&self, id: &str) -> Result<MediaFile> {
-        let connection = self.connection.lock();
+        let connection = self.reader.lock();
         connection
             .query_row(
                 "SELECT id, account_id, remote_path, cloud_path, display_name, size, etag, mime_type, (SELECT sf.source_id FROM source_files sf WHERE sf.file_id=media_files.id AND sf.present=1 ORDER BY sf.source_id LIMIT 1), COALESCE((SELECT ms.kind FROM media_sources ms JOIN source_files sf ON sf.source_id=ms.id WHERE sf.file_id=media_files.id AND sf.present=1 ORDER BY sf.source_id LIMIT 1), media_files.media_kind), COALESCE((SELECT group_concat(source_id,'|') FROM source_files WHERE file_id=media_files.id AND present=1),'')

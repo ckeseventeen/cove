@@ -4,7 +4,7 @@ import type { Route } from "../app/navigation";
 import { SONGS_DRAG_TYPE, usePlaylistActions } from "../app/playlistActions";
 import type { Library } from "../app/useLibrary";
 import { formatBytes, plural } from "../lib/format";
-import { compareAlbumOrder, containingFolder, musicFolderOf, songParts } from "../lib/media";
+import { containingFolder, musicFolderOf, songParts } from "../lib/media";
 import { showContextMenu } from "../lib/native";
 import { primaryKey } from "../lib/platform";
 import type { MediaFile } from "../lib/nimbus";
@@ -70,21 +70,36 @@ export function MusicView({ library, sourceId, album, onNavigate }: Props) {
     const scoped = sourceId
       ? library.songs.filter((file) => file.sourceIds?.includes(sourceId) || file.sourceId === sourceId)
       : library.songs;
-    const key = (file: MediaFile) => {
-      if (sort.field === "artist") return songParts(file).artist || "\uffff";
-      if (sort.field === "folder") return musicFolderOf(file);
-      return songParts(file).title;
-    };
     const direction = sort.ascending ? 1 : -1;
-    return [...scoped].sort(
-      (left, right) =>
-        direction *
-        (sort.field === "size"
-          ? left.size - right.size
-          : collator.compare(key(left), key(right)) ||
-            // Albums play in track order.
-            (sort.field === "folder" ? compareAlbumOrder(left, right) : collator.compare(songParts(left).title, songParts(right).title))),
-    );
+    const keyed = scoped.map((file) => {
+      const parts = songParts(file);
+      const key =
+        sort.field === "artist"
+          ? parts.artist || "\uffff"
+          : sort.field === "folder"
+            ? musicFolderOf(file)
+            : parts.title;
+      return {
+        file,
+        key,
+        dir: sort.field === "folder" ? containingFolder(file) ?? "" : "",
+        track: parts.track ?? Infinity,
+        title: parts.title,
+      };
+    });
+    return keyed
+      .sort(
+        (left, right) =>
+          direction *
+          (sort.field === "size"
+            ? left.file.size - right.file.size
+            : collator.compare(left.key, right.key) ||
+              // Albums play in track order.
+              (sort.field === "folder"
+                ? collator.compare(left.dir, right.dir) || left.track - right.track || collator.compare(left.title, right.title)
+                : collator.compare(left.title, right.title))),
+      )
+      .map((item) => item.file);
   }, [library.songs, sort, sourceId]);
 
   if (album) return <AlbumPage songs={songs} library={library} albumKey={album} sourceId={sourceId} onNavigate={onNavigate} />;

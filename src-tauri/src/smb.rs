@@ -141,15 +141,33 @@ mod mount {
         Ok(())
     }
 
+    async fn is_mounted_async(path: PathBuf) -> bool {
+        let check = tokio::task::spawn_blocking(move || is_mounted(&path));
+        matches!(tokio::time::timeout(MOUNT_TIMEOUT, check).await, Ok(Ok(true)))
+    }
+
+    async fn existing_mount_async(endpoint: String) -> Option<PathBuf> {
+        let check = tokio::task::spawn_blocking(move || existing_mount(&endpoint));
+        tokio::time::timeout(MOUNT_TIMEOUT, check).await.ok()?.ok()?
+    }
+
+    async fn unmount_async(path: PathBuf) {
+        let task = tokio::task::spawn_blocking(move || {
+            if let Ok(path) = c_string(&path.to_string_lossy()) {
+                unsafe { nimbus_smb_unmount(path.as_ptr()) };
+            }
+        });
+        let _ = tokio::time::timeout(MOUNT_TIMEOUT, task).await;
+    }
+
     /// Check new connection details by mounting with them; used when adding or reconnecting a share.
     pub async fn connect(account_id: &str, endpoint: &str, user: &str, password: &str) -> Result<()> {
         let _guard = MOUNTING.lock().await;
         let root = own_mount_point(account_id)?;
-        if is_mounted(&root) {
-            let path = c_string(&root.to_string_lossy())?;
-            unsafe { nimbus_smb_unmount(path.as_ptr()) };
+        if is_mounted_async(root.clone()).await {
+            unmount_async(root.clone()).await;
         }
-        if let Some(existing) = existing_mount(endpoint) {
+        if let Some(existing) = existing_mount_async(endpoint.to_owned()).await {
             let check = tokio::task::spawn_blocking(move || std::fs::read_dir(&existing).map(|_| ()));
             if matches!(tokio::time::timeout(MOUNT_TIMEOUT, check).await, Ok(Ok(Ok(())))) {
                 return Ok(());
@@ -161,16 +179,16 @@ mod mount {
     /// The folder the share is mounted at, mounting it first when needed.
     pub async fn ensure_mounted(state: &AppState, account_id: &str) -> Result<PathBuf> {
         let root = own_mount_point(account_id)?;
-        if is_mounted(&root) {
+        if is_mounted_async(root.clone()).await {
             return Ok(root);
         }
         let _guard = MOUNTING.lock().await;
-        if is_mounted(&root) {
+        if is_mounted_async(root.clone()).await {
             return Ok(root);
         }
         let (stored, password) = account_token(account_id, state).await?;
         // Finder may have mounted this share already; macOS will not mount it twice for one user.
-        if let Some(existing) = existing_mount(&stored.account.endpoint) {
+        if let Some(existing) = existing_mount_async(stored.account.endpoint.clone()).await {
             return Ok(existing);
         }
         mount(&stored.account.endpoint, &root, stored.account.username.as_deref().unwrap_or_default(), password.as_str()).await?;
@@ -180,12 +198,14 @@ mod mount {
     /// Unmount Cove's own mount of a removed share (a share Finder mounted is left alone).
     pub fn forget(account_id: &str) {
         if let Ok(root) = own_mount_point(account_id) {
-            if is_mounted(&root) {
-                if let Ok(path) = c_string(&root.to_string_lossy()) {
-                    unsafe { nimbus_smb_unmount(path.as_ptr()) };
+            tauri::async_runtime::spawn_blocking(move || {
+                if is_mounted(&root) {
+                    if let Ok(path) = c_string(&root.to_string_lossy()) {
+                        unsafe { nimbus_smb_unmount(path.as_ptr()) };
+                    }
                 }
-            }
-            let _ = std::fs::remove_dir(root);
+                let _ = std::fs::remove_dir(root);
+            });
         }
     }
 }

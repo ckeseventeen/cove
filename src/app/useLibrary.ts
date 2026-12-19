@@ -65,7 +65,13 @@ export function useLibrary(notify: Notify) {
   const [scanningIds, setScanningIds] = useState<ReadonlySet<string>>(new Set());
   const scanning = useRef(new Set<string>());
 
-  const works = useMemo(() => buildMovieWorks(files.filter((file) => file.mediaKind === "movie")), [files]);
+  const initialWorksRef = useRef<{ files: MediaFile[]; works: MediaWork[] } | null>(null);
+  const works = useMemo(() => {
+    if (initialWorksRef.current && initialWorksRef.current.files === files) {
+      return initialWorksRef.current.works;
+    }
+    return buildMovieWorks(files.filter((file) => file.mediaKind === "movie"));
+  }, [files]);
   const songs = useMemo(() => files.filter((file) => file.mediaKind === "music"), [files]);
   // PDFs from course folders are reading too: papers, textbooks and handouts appear in 文档.
   const documents = useMemo(
@@ -83,19 +89,37 @@ export function useLibrary(notify: Notify) {
     return map;
   }, [works]);
 
+  const refreshInFlight = useRef<Promise<void> | null>(null);
+  const refreshPending = useRef(false);
   const refresh = useCallback(async () => {
-    const [nextStatus, nextAccounts, nextSources, nextFiles, nextRecent] = await Promise.all([
-      getStatus(),
-      listAccounts(),
-      listMediaSources(),
-      listMediaFiles(),
-      listRecentPlayback(),
-    ]);
-    setStatus(nextStatus);
-    setAccounts(nextAccounts);
-    setSources(nextSources);
-    setFiles(nextFiles);
-    setRecent(nextRecent);
+    if (refreshInFlight.current) {
+      refreshPending.current = true;
+      return refreshInFlight.current;
+    }
+    const run = async () => {
+      try {
+        do {
+          refreshPending.current = false;
+          const [nextStatus, nextAccounts, nextSources, nextFiles, nextRecent] = await Promise.all([
+            getStatus(),
+            listAccounts(),
+            listMediaSources(),
+            listMediaFiles(),
+            listRecentPlayback(),
+          ]);
+          setStatus(nextStatus);
+          setAccounts(nextAccounts);
+          setSources(nextSources);
+          setFiles(nextFiles);
+          setRecent(nextRecent);
+        } while (refreshPending.current);
+      } finally {
+        refreshInFlight.current = null;
+      }
+    };
+    const promise = run();
+    refreshInFlight.current = promise;
+    return promise;
   }, []);
 
   const refreshRecent = useCallback(() => {
@@ -138,8 +162,10 @@ export function useLibrary(notify: Notify) {
       .catch(() => undefined);
     Promise.all([getStatus(), listAccounts(), listMediaSources(), listMediaFiles(), listRecentPlayback(), listCachedMovies()])
       .then(([nextStatus, nextAccounts, nextSources, nextFiles, nextRecent, cached]) => {
+        const nextWorks = buildMovieWorks(nextFiles.filter((file) => file.mediaKind === "movie"));
+        initialWorksRef.current = { files: nextFiles, works: nextWorks };
         const initial: Record<string, MovieMetadata> = {};
-        for (const work of buildMovieWorks(nextFiles.filter((file) => file.mediaKind === "movie"))) {
+        for (const work of nextWorks) {
           const metadata = cached[work.files[0].id];
           if (metadata && (!metadata.query || metadata.query === lookupKeyOf(work))) {
             initial[work.id] = { ...metadata, genres: metadata.genres ?? [], cast: metadata.cast ?? [] };

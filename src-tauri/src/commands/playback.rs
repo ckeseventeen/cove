@@ -136,8 +136,15 @@ async fn open_native(
 }
 
 #[tauri::command]
-pub(crate) fn playback_mark(file_ids: Vec<String>, watched: bool, state: State<'_, AppState>) -> Result<()> {
-    state.store.mark_watched(&file_ids, watched)
+pub(crate) async fn playback_mark(
+    file_ids: Vec<String>,
+    watched: bool,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.mark_watched(&file_ids, watched))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
@@ -217,12 +224,15 @@ pub(crate) async fn player_control(
 }
 
 #[tauri::command]
-pub(crate) fn player_current_file(state: State<'_, AppState>) -> Result<Option<MediaFile>> {
-    state
-        .player
-        .current_file_id()
-        .map(|file_id| state.store.get_media_file(&file_id))
-        .transpose()
+pub(crate) async fn player_current_file(state: State<'_, AppState>) -> Result<Option<MediaFile>> {
+    let file_id = state.player.current_file_id();
+    let Some(file_id) = file_id else {
+        return Ok(None);
+    };
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.get_media_file(&file_id).map(Some))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
@@ -231,14 +241,29 @@ pub(crate) async fn player_status(state: State<'_, AppState>) -> Result<player::
 }
 
 #[tauri::command]
-pub(crate) fn player_playlist(state: State<'_, AppState>) -> Result<Vec<MediaFile>> {
-    Ok(state.player.playlist())
+pub(crate) async fn player_playlist(state: State<'_, AppState>) -> Result<Vec<MediaFile>> {
+    let player = state.player.clone();
+    tokio::task::spawn_blocking(move || player.playlist())
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))
 }
 
 /// Play through these files in order (a course): the video controls step and list by it.
 #[tauri::command]
-pub(crate) fn player_set_playlist(file_ids: Vec<String>, state: State<'_, AppState>) -> Result<()> {
-    let files = file_ids.iter().filter_map(|id| state.store.get_media_file(id).ok()).collect();
-    state.player.set_playlist(files);
+pub(crate) async fn player_set_playlist(
+    file_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    let store = Arc::clone(&state.store);
+    let player = state.player.clone();
+    tokio::task::spawn_blocking(move || {
+        let files = file_ids
+            .iter()
+            .filter_map(|id| store.get_media_file(id).ok())
+            .collect();
+        player.set_playlist(files);
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))?;
     Ok(())
 }

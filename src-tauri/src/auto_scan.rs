@@ -35,6 +35,7 @@ static WATCHER: LazyLock<parking_lot::Mutex<Option<notify::RecommendedWatcher>>>
 static WATCHED: LazyLock<parking_lot::Mutex<Vec<(PathBuf, String)>>> = LazyLock::new(Default::default);
 static CHANGED: LazyLock<parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>> =
     LazyLock::new(Default::default);
+static WATCH_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 /// Held while a source scans, so a background scan never runs over a manual one.
 struct ScanGuard(String);
@@ -139,7 +140,14 @@ async fn scan_due(app: &AppHandle) {
 pub fn start(app: AppHandle) {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
     *CHANGED.lock() = Some(sender);
-    watch_local_sources(&app);
+    let watch_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let app = watch_app.clone();
+            let _ = tokio::task::spawn_blocking(move || rebuild_local_watchers(&app)).await;
+            WATCH_WAKE.notified().await;
+        }
+    });
 
     // Local folders that changed: wait for the changes to settle (bounded by MAX_SETTLE), then rescan each once.
     let changed_app = app.clone();
@@ -190,8 +198,13 @@ fn relevant(path: &std::path::Path) -> bool {
     }
 }
 
-/// (Re)watch the folders of local sources; called at start, when a source is added, and each tick.
-pub(crate) fn watch_local_sources(app: &AppHandle) {
+/// Ask the background watcher task to reconcile local FSEvents watchers without blocking the caller.
+pub(crate) fn watch_local_sources(_app: &AppHandle) {
+    WATCH_WAKE.notify_one();
+}
+
+/// (Re)watch the folders of local sources; runs only on the background blocking task.
+fn rebuild_local_watchers(app: &AppHandle) {
     let state = app.state::<AppState>();
     let Ok(sources) = state.store.list_media_sources() else {
         return;

@@ -42,6 +42,33 @@ export function cleanWorkTitle(value: string) {
   const bracketTitle = /^(?:19|20)\d{2}$/.test(title) && !releaseYearOf(untagged) && /[一-鿿]/.test(group) && !/www\.|\.(?:com|net|org|cc|cn|me|tv|la)\b/i.test(group);
   return (bracketTitle && cleanTitleText(stem)) || title || cleanTitleText(stem);
 }
+const CLEAN_YEAR_RE = new RegExp(String.raw`(?:[ (（]+|(?<=[一-鿿]))${YEAR_WORD}(?!.*(?:[ (（]|[一-鿿])${YEAR_WORD}).*$`, "i");
+const CLEAN_QUALITY_RE = new RegExp(String.raw`(?:[ ._-]*)(?:(?:hd|bd)[ ._-]?)?(?:${QUALITY})\b.*$`, "i");
+const CLEAN_SEASON_RE = new RegExp(String.raw`\s*(?:${SEASON_WORD}|season\s*\d{1,2}|(?<=[一-鿿\s])s\d{1,2}(?:\s*[-~～]\s*s?\d{1,2})?)\s*$`, "i");
+const FOLDER_SEASON_RE = new RegExp(String.raw`(?:season\s*\d+|${SEASON_WORD}).*$`, "i");
+const EPISODE_GROUP_PREFIX_RE = /^[\[【][^\]】]+[\]】]/;
+const EPISODE_AFTER_GROUP_RE = /\s[-–—]\s(\d{2,3})(?:v\d)?\s*(?=[\[【(（]|$)/;
+const EPISODE_ZH_RE = /第([零一二两三四五六七八九十百千\d]+)([集话期回])(?:[ ._]?[（(]?([上中下])[）)]?[集篇部]?(?![一-鿿])|[ ._]?(加更|会员版))?/;
+/** Variety shows by air date: "快乐大本营.20230101", "奔跑吧 2023-10-27". A camera's timestamp ("VID_20230101_123456") is not one. */
+const AIR_DATE = /[ ._-]*(?<!\d)((?:19|20)\d{2})([-._]?)(0[1-9]|1[0-2])\2(0[1-9]|[12]\d|3[01])(?!\d)(?![ ._-]?(?:at[ ._])?\d{2}[-.:]?\d{2}[-.:]?\d{2})/;
+const EPISODE_PATTERNS_BEFORE_GROUP: RegExp[] = [
+  /s\d{1,2}[ ._-]?e(\d{1,3})/i,
+  /(?<![a-z])se\d{1,2}[ ._-](\d{1,3})(?!\d)/i,
+  /(?<![a-z])(?:ep|episode)[ ._-]?(\d{1,3})(?!\d)/i,
+  /(?<![a-z])e(\d{1,3})(?!\d)/i,
+  AIR_DATE,
+  // Fansub numbering: "[桜都字幕组] 葬送的芙莉莲 [01][1080P]"; a later bracketed number wins.
+  /[\[【（(](\d{1,3})[\]】）)](?!.*[\[【（(]\d{1,3}[\]】）)])/,
+];
+const EPISODE_PATTERNS_AFTER_GROUP: RegExp[] = [
+  // "大明王朝1566HD1080P01": the number follows the resolution tag directly.
+  /(?:hd|bd)?[ ._-]?(?:4k|2160p|1080p|720p)[ ._-]?(\d{2,3})$/i,
+  new RegExp(String.raw`[ ._-]+(0\d{1,2}|\d{2,3})(?:$|[ ._-]+(?:${RELEASE_TAG}).*$)`, "i"),
+  // "潜伏01": a zero-padded number right after a Chinese title. "唐人街探案3" stays a film.
+  /(?<=[一-鿿])(0\d|\d{3})$/,
+  new RegExp(String.raw`^(\d{1,3})(?:$|[ ._-]+(?:${RELEASE_TAG}).*$|HD.*$)`, "i"),
+];
+
 function cleanTitleText(stem: string) {
   return stem
     // Characters inserted to dodge takedowns: 绝丨命毒师 → 绝命毒师.
@@ -63,11 +90,11 @@ function cleanTitleText(stem: string) {
     .replace(/\s(?:bd-?hr|hr-hdtv|hdtv|bdrip|x26[45]|h\.?26[45]|hevc|aac|ac3|dts(?:-hd)?|\d{3,4}x\d{3,4})\b.*$/i, "")
     // The release year is the last one: "Blade Runner 2049 2017" keeps 2049; "让子弹飞2010" drops it, and so does
     // an air date before the episode ("快乐大本营 20230101 第1期").
-    .replace(new RegExp(String.raw`(?:[ (（]+|(?<=[一-鿿]))${YEAR_WORD}(?!.*(?:[ (（]|[一-鿿])${YEAR_WORD}).*$`, "i"), "")
-    .replace(new RegExp(String.raw`(?:[ ._-]*)(?:(?:hd|bd)[ ._-]?)?(?:${QUALITY})\b.*$`, "i"), "")
+    .replace(CLEAN_YEAR_RE, "")
+    .replace(CLEAN_QUALITY_RE, "")
     .replace(/[（(]\s*\d{1,2}\s*[）)]$/, "")
     .replace(DISC, "")
-    .replace(new RegExp(String.raw`\s*(?:${SEASON_WORD}|season\s*\d{1,2}|(?<=[一-鿿\s])s\d{1,2}(?:\s*[-~～]\s*s?\d{1,2})?)\s*$`, "i"), "")
+    .replace(CLEAN_SEASON_RE, "")
     .replace(/[\s(（《._\-–—:：·]+$/, "")
     .replace(/\s+/g, " ").trim();
 }
@@ -109,41 +136,35 @@ export function seasonLabel(season: number) { return season === 0 ? "特别篇" 
 
 /** Halves and extras of one variety episode stay apart and in order: "第1期上", "第1期（下）", "第1期 下", "第1期加更". */
 const EPISODE_PART: Record<string, number> = { 上: 0.1, 中: 0.2, 下: 0.3, 加更: 0.5, 会员版: 0.6 };
-/** Variety shows by air date: "快乐大本营.20230101", "奔跑吧 2023-10-27". A camera's timestamp ("VID_20230101_123456") is not one. */
-const AIR_DATE = /[ ._-]*(?<!\d)((?:19|20)\d{2})([-._]?)(0[1-9]|1[0-2])\2(0[1-9]|[12]\d|3[01])(?!\d)(?![ ._-]?(?:at[ ._])?\d{2}[-.:]?\d{2}[-.:]?\d{2})/;
 
 /** Where an episode marker starts in a file name, the episode number it gives, and its label when "第 N 集" does not fit. */
 function episodeMatch(name: string): { episode: number; at: number; label?: string } | null {
   // "让子弹飞.Disc.02" is the second half of a film, not episode 2.
   const stem = name.replace(DISC, "");
-  const zh = stem.match(/第([零一二两三四五六七八九十百千\d]+)([集话期回])(?:[ ._]?[（(]?([上中下])[）)]?[集篇部]?(?![一-鿿])|[ ._]?(加更|会员版))?/);
+  const zh = stem.match(EPISODE_ZH_RE);
   if (zh?.index !== undefined) {
     const episode = chineseNumber(zh[1]);
     const part = zh[3] ?? zh[4];
     const unit = zh[2] === "期" ? "期" : "集";
     return { episode: episode + (part ? EPISODE_PART[part] : 0), at: zh.index, label: part || unit === "期" ? `第 ${episode} ${unit}${part ?? ""}` : undefined };
   }
-  const patterns: RegExp[] = [
-    /s\d{1,2}[ ._-]?e(\d{1,3})/i,
-    /(?<![a-z])se\d{1,2}[ ._-](\d{1,3})(?!\d)/i,
-    /(?<![a-z])(?:ep|episode)[ ._-]?(\d{1,3})(?!\d)/i,
-    /(?<![a-z])e(\d{1,3})(?!\d)/i,
-    AIR_DATE,
-    // Fansub numbering: "[桜都字幕组] 葬送的芙莉莲 [01][1080P]"; a later bracketed number wins.
-    /[\[【（(](\d{1,3})[\]】）)](?!.*[\[【（(]\d{1,3}[\]】）)])/,
-    // "[Sakurato] Shingeki no Kyojin - 01 [1080P]", after a group tag so "Apollo 13 (1995)" stays a film.
-    /(?<=^[\[【][^\]】]+[\]】].*?)\s[-–—]\s(\d{2,3})(?:v\d)?\s*(?=[\[【(（]|$)/,
-    // "大明王朝1566HD1080P01": the number follows the resolution tag directly.
-    /(?:hd|bd)?[ ._-]?(?:4k|2160p|1080p|720p)[ ._-]?(\d{2,3})$/i,
-    new RegExp(String.raw`[ ._-]+(0\d{1,2}|\d{2,3})(?:$|[ ._-]+(?:${RELEASE_TAG}).*$)`, "i"),
-    // "潜伏01": a zero-padded number right after a Chinese title. "唐人街探案3" stays a film.
-    /(?<=[一-鿿])(0\d|\d{3})$/,
-    new RegExp(String.raw`^(\d{1,3})(?:$|[ ._-]+(?:${RELEASE_TAG}).*$|HD.*$)`, "i"),
-  ];
-  for (const pattern of patterns) {
+  for (const pattern of EPISODE_PATTERNS_BEFORE_GROUP) {
     const match = stem.match(pattern);
     if (match?.index === undefined) continue;
     if (pattern === AIR_DATE) return { episode: Number(match[1] + match[3] + match[4]), at: match.index, label: `${match[1]}-${match[3]}-${match[4]}` };
+    return { episode: Number(match[1]), at: match.index };
+  }
+  // "[Sakurato] Shingeki no Kyojin - 01 [1080P]", after a group tag so "Apollo 13 (1995)" stays a film.
+  const groupPrefix = stem.match(EPISODE_GROUP_PREFIX_RE);
+  if (groupPrefix) {
+    const afterGroup = stem.slice(groupPrefix[0].length).match(EPISODE_AFTER_GROUP_RE);
+    if (afterGroup?.index !== undefined) {
+      return { episode: Number(afterGroup[1]), at: groupPrefix[0].length + afterGroup.index };
+    }
+  }
+  for (const pattern of EPISODE_PATTERNS_AFTER_GROUP) {
+    const match = stem.match(pattern);
+    if (match?.index === undefined) continue;
     return { episode: Number(match[1]), at: match.index };
   }
   // Mini-series split into "Part1…Part4". A dated name ("…Part.1.2010") is a film in parts and stays a film.
@@ -159,7 +180,7 @@ const usableTitle = (title: string) => !!title && !/^\d+$/.test(title) && !/^(4k
 function folderTitle(file: MediaFile) {
   for (const folder of foldersOf(file).reverse()) {
     if (CATEGORY_FOLDER.test(folder) || PURE_SEASON_FOLDER.test(folder) || EXTRAS_FOLDER.test(folder)) continue;
-    let title = cleanWorkTitle(folder.replace(new RegExp(String.raw`(?:season\s*\d+|${SEASON_WORD}).*$`, "i"), ""));
+    let title = cleanWorkTitle(folder.replace(FOLDER_SEASON_RE, ""));
     // "我们与恶的距离2" holding season 2 is the show "我们与恶的距离".
     const season = seasonOf(file);
     if (season > 1 && title.endsWith(String(season)) && /\D$/.test(title.slice(0, -String(season).length))) {
@@ -272,8 +293,21 @@ export function buildMovieWorks(movieFiles: MediaFile[]) {
 
   return [...groups.entries()].map(([id, group]): MediaWork => {
     // A film in parts plays from CD1, not from the largest file.
-    const files = group.files.sort((a, b) => compareSeasons(seasonOf(a), seasonOf(b)) || (episodeOf(a) ?? Infinity) - (episodeOf(b) ?? Infinity) || filmPartOf(a) - filmPartOf(b) || b.size - a.size);
-    const seasons = [...new Set(files.map(seasonOf))].sort(compareSeasons);
+    const keyed = group.files.map((file) => ({
+      file,
+      season: seasonOf(file),
+      episode: episodeOf(file) ?? Infinity,
+      part: filmPartOf(file),
+    }));
+    keyed.sort(
+      (a, b) =>
+        compareSeasons(a.season, b.season) ||
+        a.episode - b.episode ||
+        a.part - b.part ||
+        b.file.size - a.file.size,
+    );
+    const files = keyed.map((entry) => entry.file);
+    const seasons = [...new Set(keyed.map((entry) => entry.season))].sort(compareSeasons);
     // The name most files agree on ("Game of Thrones" over "权力的游戏" when most seasons use it).
     const title = [...group.titles.entries()].sort((left, right) => right[1] - left[1])[0]?.[0] ?? titleCandidateOf(files[0]);
     return { id, title, year: group.year || undefined, files, seasons, isSeries: group.series };

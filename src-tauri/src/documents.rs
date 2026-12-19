@@ -31,7 +31,9 @@ mod pdfkit {
             return;
         }
         let key = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
-        super::page_changed(&key, page.max(0) as u32, page_count.max(0) as u32);
+        let page = page.max(0) as u32;
+        let page_count = page_count.max(0) as u32;
+        tauri::async_runtime::spawn_blocking(move || super::page_changed(&key, page, page_count));
     }
 
     pub fn install() {
@@ -73,8 +75,10 @@ fn page_changed(key: &str, page: u32, page_count: u32) {
 
 /// The pdf.js reader reports the page it is on.
 #[tauri::command]
-pub(crate) fn document_page_changed(key: String, page: u32, page_count: u32) {
-    page_changed(&key, page, page_count);
+pub(crate) async fn document_page_changed(key: String, page: u32, page_count: u32) -> Result<()> {
+    tokio::task::spawn_blocking(move || page_changed(&key, page, page_count))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))
 }
 
 /// Open `file` in a reader window of its own, or bring forward the one already reading it.
@@ -381,8 +385,13 @@ pub(crate) async fn document_open_file(
 }
 
 #[tauri::command]
-pub(crate) fn document_progress_list(state: State<'_, AppState>) -> Result<Vec<ReadingProgress>> {
-    state.store.list_reading_progress(200)
+pub(crate) async fn document_progress_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<ReadingProgress>> {
+    let store = std::sync::Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.list_reading_progress(200))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[cfg(test)]

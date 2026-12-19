@@ -2,43 +2,63 @@ use super::super::*;
 use super::accounts::account_token;
 
 #[tauri::command]
-pub(crate) fn playback_recent(state: State<'_, AppState>) -> Result<Vec<serde_json::Value>> {
-    state.store.recent_playback()
+pub(crate) async fn playback_recent(
+    state: State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.recent_playback())
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 #[tauri::command]
-pub(crate) fn metadata_cached_movies(
+pub(crate) async fn metadata_cached_movies(
     state: State<'_, AppState>,
 ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
-    super::metadata::launch_movies(&state.store)
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || super::metadata::launch_movies(&store))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 /// Song details already looked up (title, artist, album, artwork), without lyrics, for the
 /// artist and album views.
 #[tauri::command]
-pub(crate) fn music_metadata_cached(state: State<'_, AppState>) -> Result<std::collections::HashMap<String, serde_json::Value>> {
-    Ok(state
-        .store
-        .cached_payloads("music")?
-        .into_iter()
-        .filter_map(|(file_id, payload)| {
-            let metadata: crate::metadata::MusicMetadata = serde_json::from_str(&payload).ok()?;
-            Some((
-                file_id,
-                serde_json::json!({
-                    "title": metadata.title,
-                    "artist": metadata.artist,
-                    "album": metadata.album,
-                    "artworkUrl": metadata.artwork_url,
-                }),
-            ))
-        })
-        .collect())
+pub(crate) async fn music_metadata_cached(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        Ok(store
+            .cached_payloads("music")?
+            .into_iter()
+            .filter_map(|(file_id, payload)| {
+                let metadata: crate::metadata::MusicMetadata =
+                    serde_json::from_str(&payload).ok()?;
+                Some((
+                    file_id,
+                    serde_json::json!({
+                        "title": metadata.title,
+                        "artist": metadata.artist,
+                        "album": metadata.album,
+                        "artworkUrl": metadata.artwork_url,
+                    }),
+                ))
+            })
+            .collect())
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 /// 最近添加 / 最常播放 / 最近播放, as lists of song ids in order.
 #[tauri::command]
-pub(crate) fn music_smart_lists(state: State<'_, AppState>) -> Result<serde_json::Value> {
-    let (added, most, recent) = state.store.smart_music_lists()?;
-    Ok(serde_json::json!({ "recentlyAdded": added, "mostPlayed": most, "recentlyPlayed": recent }))
+pub(crate) async fn music_smart_lists(state: State<'_, AppState>) -> Result<serde_json::Value> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let (added, most, recent) = store.smart_music_lists()?;
+        Ok(serde_json::json!({ "recentlyAdded": added, "mostPlayed": most, "recentlyPlayed": recent }))
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 fn cloud_files(state: &AppState, file_ids: &[String]) -> Vec<MediaFile> {
@@ -56,44 +76,69 @@ fn cloud_files(state: &AppState, file_ids: &[String]) -> Vec<MediaFile> {
 
 /// Download videos from the cloud to watch without streaming; returns how many were queued.
 #[tauri::command]
-pub(crate) fn offline_download(file_ids: Vec<String>, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<usize> {
-    Ok(crate::offline::enqueue(&app, cloud_files(&state, &file_ids)))
+pub(crate) async fn offline_download(
+    file_ids: Vec<String>,
+    app: tauri::AppHandle,
+) -> Result<usize> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        crate::offline::enqueue(&app, cloud_files(&state, &file_ids))
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))
 }
 
 #[tauri::command]
-pub(crate) fn offline_cancel(file_ids: Vec<String>, app: tauri::AppHandle) -> Result<()> {
-    crate::offline::cancel(&app, &file_ids);
-    Ok(())
+pub(crate) async fn offline_cancel(file_ids: Vec<String>, app: tauri::AppHandle) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        crate::offline::cancel(&app, &file_ids);
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))
 }
 
 #[tauri::command]
-pub(crate) fn offline_remove(file_ids: Vec<String>, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<()> {
-    let files: Vec<MediaFile> = file_ids.iter().filter_map(|id| state.store.get_media_file(id).ok()).collect();
-    crate::offline::remove(&app, &files);
-    Ok(())
+pub(crate) async fn offline_remove(file_ids: Vec<String>, app: tauri::AppHandle) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let files: Vec<MediaFile> = file_ids
+            .iter()
+            .filter_map(|id| state.store.get_media_file(id).ok())
+            .collect();
+        crate::offline::remove(&app, &files);
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))
 }
 
 #[tauri::command]
-pub(crate) fn offline_list(state: State<'_, AppState>) -> Result<Vec<crate::offline::Progress>> {
-    Ok(crate::offline::list(&state))
+pub(crate) async fn offline_list(app: tauri::AppHandle) -> Result<Vec<crate::offline::Progress>> {
+    tokio::task::spawn_blocking(move || crate::offline::list(&app.state::<AppState>()))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))
 }
 
 #[tauri::command]
-pub(crate) fn metadata_cache_clear(state: State<'_, AppState>) -> Result<()> {
-    state.store.clear_metadata()
+pub(crate) async fn metadata_cache_clear(state: State<'_, AppState>) -> Result<()> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.clear_metadata())
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
 pub(crate) async fn app_status(state: State<'_, AppState>) -> Result<AppStatus> {
-    let account_count = state.store.list_accounts()?.len();
-    let (baidu_configured, tmdb_configured) = tokio::task::spawn_blocking(|| {
-        (
-            config::BaiduConfig::load().is_ok(),
-            config::TmdbConfig::load().is_ok(),
-        )
-    })
-    .await
-    .map_err(|e| NimbusError::Internal(e.to_string()))?;
+    let store = Arc::clone(&state.store);
+    let (account_count, baidu_configured, tmdb_configured) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok((
+                store.list_accounts()?.len(),
+                config::BaiduConfig::load().is_ok(),
+                config::TmdbConfig::load().is_ok(),
+            ))
+        })
+        .await
+        .map_err(|e| NimbusError::Internal(e.to_string()))??;
     Ok(AppStatus {
         platform: if cfg!(windows) { "Windows" } else { "macOS" }.into(),
         database_ready: true,
@@ -149,40 +194,55 @@ pub(crate) async fn service_settings_save(values: std::collections::HashMap<Stri
 }
 
 #[tauri::command]
-pub(crate) fn sync_status(state: State<'_, AppState>) -> Result<crate::sync::SyncStatus> {
-    crate::sync::status(&state)
+pub(crate) async fn sync_status(app: tauri::AppHandle) -> Result<crate::sync::SyncStatus> {
+    tokio::task::spawn_blocking(move || crate::sync::status(&app.state::<AppState>()))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 /// Turns sync between computers on (`account_id` and a folder on it) or off (no account).
 #[tauri::command]
-pub(crate) fn sync_configure(
+pub(crate) async fn sync_configure(
     account_id: Option<String>,
     folder: String,
     device_name: String,
-    state: State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<crate::sync::SyncStatus> {
-    crate::sync::configure(&state, account_id, folder, device_name)?;
-    crate::sync::status(&state)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        crate::sync::configure(&state, account_id, folder, device_name)?;
+        crate::sync::status(&state)
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
 pub(crate) async fn sync_now(app: tauri::AppHandle) -> Result<crate::sync::SyncStatus> {
     crate::sync::run(&app).await?;
-    crate::sync::status(&app.state::<AppState>())
+    tokio::task::spawn_blocking(move || crate::sync::status(&app.state::<AppState>()))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
-pub(crate) fn media_file_list(state: State<'_, AppState>) -> Result<Vec<MediaFile>> {
-    state.store.list_media_files()
+pub(crate) async fn media_file_list(state: State<'_, AppState>) -> Result<Vec<MediaFile>> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.list_media_files())
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
-pub(crate) fn media_source_list(state: State<'_, AppState>) -> Result<Vec<MediaSource>> {
-    state.store.list_media_sources()
+pub(crate) async fn media_source_list(state: State<'_, AppState>) -> Result<Vec<MediaSource>> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.list_media_sources())
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
-pub(crate) fn media_source_add(
+pub(crate) async fn media_source_add(
     account_id: String,
     kind: String,
     remote_root: String,
@@ -193,7 +253,6 @@ pub(crate) fn media_source_add(
     if !matches!(kind.as_str(), "movie" | "music" | "document" | "course") {
         return Err(NimbusError::Validation("媒体类型只能是影视、音乐、文档或课程".into()));
     }
-    state.store.get_account(&account_id)?;
     // "/电影/" and "/电影" are one folder; keep one spelling so it can only be added once.
     let remote_root = match remote_root.trim().trim_end_matches('/') {
         "" => "/".to_owned(),
@@ -204,22 +263,36 @@ pub(crate) fn media_source_add(
             "不能把整个网盘设为媒体库，请选择具体文件夹".into(),
         ));
     }
-    let source = MediaSource {
-        id: Uuid::new_v4().to_string(),
-        account_id,
-        kind,
-        remote_root,
-        label: label.trim().to_owned(),
-        last_scan_at: None,
-    };
-    state.store.insert_media_source(&source)?;
+    let store = Arc::clone(&state.store);
+    let source = tokio::task::spawn_blocking(move || -> Result<MediaSource> {
+        store.get_account(&account_id)?;
+        let source = MediaSource {
+            id: Uuid::new_v4().to_string(),
+            account_id,
+            kind,
+            remote_root,
+            label: label.trim().to_owned(),
+            last_scan_at: None,
+        };
+        store.insert_media_source(&source)?;
+        Ok(source)
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))??;
     crate::auto_scan::watch_local_sources(&app);
     Ok(source)
 }
 
 #[tauri::command]
-pub(crate) fn media_source_remove(source_id: String, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<()> {
-    state.store.delete_media_source(&source_id)?;
+pub(crate) async fn media_source_remove(
+    source_id: String,
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<()> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.delete_media_source(&source_id))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))??;
     crate::auto_scan::watch_local_sources(&app);
     Ok(())
 }
@@ -285,23 +358,28 @@ pub(crate) async fn scan_source(state: &AppState, source_id: &str) -> Result<Sca
             })??
         }
     };
-    // Folders the scan could not read keep what they had, and the scan still counts as complete.
-    if !result.skipped_directories.is_empty() {
-        local_storage::keep_skipped(
-            &mut files,
-            state.store.list_media_files()?,
-            &source.id,
-            &result.skipped_directories,
-        );
-        result.media_files = files.len();
-    }
-    for file in &mut files {
-        file.source_id = Some(source.id.clone());
-        file.media_kind = Some(source.kind.clone());
-    }
-    state
-        .store
-        .replace_source_files(&source, &files, !result.truncated)?;
+    let store = Arc::clone(&state.store);
+    let source_for_save = source.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<ScanResult> {
+        // Folders the scan could not read keep what they had, and the scan still counts as complete.
+        if !result.skipped_directories.is_empty() {
+            local_storage::keep_skipped(
+                &mut files,
+                store.list_media_files()?,
+                &source_for_save.id,
+                &result.skipped_directories,
+            );
+            result.media_files = files.len();
+        }
+        for file in &mut files {
+            file.source_id = Some(source_for_save.id.clone());
+            file.media_kind = Some(source_for_save.kind.clone());
+        }
+        store.replace_source_files(&source_for_save, &files, !result.truncated)?;
+        Ok(result)
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(format!("写入资料库失败：{error}")))??;
     Ok(result)
 }
 
@@ -314,41 +392,63 @@ fn playlist_name(name: &str) -> Result<String> {
 }
 
 #[tauri::command]
-pub(crate) fn playlist_list(state: State<'_, AppState>) -> Result<Vec<model::Playlist>> {
-    state.store.list_playlists()
+pub(crate) async fn playlist_list(state: State<'_, AppState>) -> Result<Vec<model::Playlist>> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.list_playlists())
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
-pub(crate) fn playlist_create(
+pub(crate) async fn playlist_create(
     name: String,
     file_ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<model::Playlist> {
-    let id = Uuid::new_v4().to_string();
-    state.store.create_playlist(&id, &playlist_name(&name)?, &file_ids)?;
-    state
-        .store
-        .list_playlists()?
-        .into_iter()
-        .find(|playlist| playlist.id == id)
-        .ok_or_else(|| NimbusError::Internal("播放列表创建失败".into()))
+    let name = playlist_name(&name)?;
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let id = Uuid::new_v4().to_string();
+        store.create_playlist(&id, &name, &file_ids)?;
+        store
+            .list_playlists()?
+            .into_iter()
+            .find(|playlist| playlist.id == id)
+            .ok_or_else(|| NimbusError::Internal("播放列表创建失败".into()))
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
-pub(crate) fn playlist_rename(id: String, name: String, state: State<'_, AppState>) -> Result<()> {
-    state.store.rename_playlist(&id, &playlist_name(&name)?)
+pub(crate) async fn playlist_rename(
+    id: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    let name = playlist_name(&name)?;
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.rename_playlist(&id, &name))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
-pub(crate) fn playlist_delete(id: String, state: State<'_, AppState>) -> Result<()> {
-    state.store.delete_playlist(&id)
+pub(crate) async fn playlist_delete(id: String, state: State<'_, AppState>) -> Result<()> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.delete_playlist(&id))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
-pub(crate) fn playlist_set_items(
+pub(crate) async fn playlist_set_items(
     id: String,
     file_ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    state.store.set_playlist_items(&id, &file_ids)
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.set_playlist_items(&id, &file_ids))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }

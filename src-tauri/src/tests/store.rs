@@ -645,3 +645,47 @@ fn course_folders_are_accepted_and_keep_their_speed() {
     assert_eq!(fixture.store.latest_speed(&[files[0].id.clone(), files[1].id.clone()]).unwrap(), Some(1.5));
     assert_eq!(fixture.store.latest_speed(&[files[1].id.clone()]).unwrap(), None);
 }
+
+#[test]
+fn wal_reads_do_not_block_while_writer_transaction_is_open() {
+    let fixture = Fixture::new();
+    let source = fixture.source("wal-source");
+    fixture.store.replace_source_files(&source, &[file("before.mkv")], true).unwrap();
+
+    // Hold the writer mutex with an uncommitted transaction; reader queries must still complete.
+    let mut writer = fixture.store.connection.lock();
+    let tx = writer.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO media_files (id, account_id, remote_path, display_name, size, scan_state)
+         VALUES ('pending-id', 'local', '/pending.mkv', 'pending.mkv', 1, 'ready')",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO source_files (source_id, file_id, present) VALUES (?1, 'pending-id', 1)",
+        [&source.id],
+    )
+    .unwrap();
+
+    let during: Vec<_> = fixture
+        .store
+        .list_media_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| f.display_name)
+        .collect();
+    assert_eq!(during, ["before.mkv"]);
+
+    tx.commit().unwrap();
+    drop(writer);
+
+    let mut after: Vec<_> = fixture
+        .store
+        .list_media_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| f.display_name)
+        .collect();
+    after.sort();
+    assert_eq!(after, ["before.mkv", "pending.mkv"]);
+}

@@ -156,7 +156,12 @@ pub fn destroy_player(handle: usize, view: Option<usize>) {
         unsafe { nimbus_mpv_view_destroy(view as *mut c_void) };
     }
     if handle != 0 {
-        unsafe { mpv_terminate_destroy(handle as *mut MpvHandle) };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            unsafe { mpv_terminate_destroy(handle as *mut MpvHandle) };
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(2));
     }
 }
 

@@ -483,6 +483,7 @@ export function StorageView({ library, account, path, clipboard, onClipboard, on
   const movieSource = sourceAt("movie", path);
   const musicSource = sourceAt("music", path);
   const documentSource = sourceAt("document", path);
+  const courseSource = sourceAt("course", path);
   const statusParts = [
     loading && !entries.length ? null : filter.trim() ? `${sorted.length} / ${plural(entries.length, "项")}` : plural(entries.length, "项"),
     selectedEntry ? `已选择“${selectedEntry.name}”` : null,
@@ -525,16 +526,17 @@ export function StorageView({ library, account, path, clipboard, onClipboard, on
               </button>
             </span>
           ))}
-          {(movieSource || musicSource || documentSource) && (
+          {(movieSource || musicSource || documentSource || courseSource) && (
             <span className="pathbar-badges">
               {movieSource && <span className="badge accent">影视文件夹</span>}
               {musicSource && <span className="badge accent">音乐文件夹</span>}
               {documentSource && <span className="badge accent">文档文件夹</span>}
+              {courseSource && <span className="badge accent">课程文件夹</span>}
             </span>
           )}
         </nav>
         <div className="browser-tools">
-          {path !== "/" && !movieSource && !musicSource && !documentSource && (
+          {path !== "/" && !movieSource && !musicSource && !documentSource && !courseSource && (
             <button className="btn" onClick={(event) => void showContextMenu(event, libraryItems(path))}>
               <Plus size={12} />
               添加到资料库
@@ -619,7 +621,7 @@ export function StorageView({ library, account, path, clipboard, onClipboard, on
                   {section.entries.map((entry) => {
                     const classification = classifyEntry(entry.name, entry.isDir);
                     const source = entry.isDir
-                      ? sourceAt("movie", entry.path) ?? sourceAt("music", entry.path) ?? sourceAt("document", entry.path)
+                      ? sourceAt("movie", entry.path) ?? sourceAt("music", entry.path) ?? sourceAt("document", entry.path) ?? sourceAt("course", entry.path)
                       : undefined;
                     return (
                       <div

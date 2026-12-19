@@ -5,7 +5,11 @@
 #import <mpv/render_gl.h>
 #include <stdatomic.h>
 
-@interface NimbusMpvOpenGLView : NSOpenGLView
+@interface NimbusMpvOpenGLView : NSOpenGLView {
+@public
+    atomic_bool _displayPending;
+    atomic_bool _isHidden;
+}
 @property(nonatomic, assign) mpv_render_context *mpvGL;
 @end
 
@@ -20,7 +24,13 @@ static void *nimbus_get_proc_address(void *context, const char *name) {
 
 static void nimbus_mpv_update(void *context) {
     NimbusMpvOpenGLView *view = (__bridge NimbusMpvOpenGLView *)context;
+    if (!view || atomic_load(&view->_isHidden)) return;
+    if (atomic_exchange(&view->_displayPending, true)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load(&view->_isHidden)) {
+            atomic_store(&view->_displayPending, false);
+            return;
+        }
         [view setNeedsDisplay:YES];
     });
 }
@@ -44,16 +54,22 @@ static void nimbus_mpv_update(void *context) {
         self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         self.wantsBestResolutionOpenGLSurface = YES;
         self.mpvGL = NULL;
-        GLint swapInterval = 1;
+        atomic_init(&_displayPending, false);
+        atomic_init(&_isHidden, false);
+        // Never block AppKit's main thread waiting on display VSync.
+        GLint swapInterval = 0;
         [self.openGLContext setValues:&swapInterval forParameter:NSOpenGLContextParameterSwapInterval];
     }
     return self;
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    atomic_store(&self->_displayPending, false);
     [self.openGLContext makeCurrentContext];
     NSRect backing = [self convertRectToBacking:self.bounds];
     if (self.mpvGL) {
+        mpv_render_context_update(self.mpvGL);
         mpv_opengl_fbo fbo = {
             .fbo = 0,
             .w = (int)backing.size.width,
@@ -110,6 +126,7 @@ int nimbus_mpv_view_attach(void *view_pointer, mpv_handle *mpv) {
             view.mpvGL = render_context;
             mpv_render_context_set_update_callback(view.mpvGL, nimbus_mpv_update,
                                                    (__bridge void *)view);
+            atomic_store(&view->_displayPending, false);
             [view setNeedsDisplay:YES];
         }
     };
@@ -121,7 +138,12 @@ int nimbus_mpv_view_attach(void *view_pointer, mpv_handle *mpv) {
 void nimbus_mpv_view_set_hidden(void *view_pointer, bool hidden) {
     void (^update)(void) = ^{
         NimbusMpvOpenGLView *view = (__bridge NimbusMpvOpenGLView *)view_pointer;
+        atomic_store(&view->_isHidden, hidden);
         view.hidden = hidden;
+        if (!hidden) {
+            atomic_store(&view->_displayPending, false);
+            [view setNeedsDisplay:YES];
+        }
     };
     if (NSThread.isMainThread) update();
     else dispatch_async(dispatch_get_main_queue(), update);

@@ -29,8 +29,11 @@ pub(crate) async fn save_account(
 }
 
 #[tauri::command]
-pub(crate) fn account_list(state: State<'_, AppState>) -> Result<Vec<Account>> {
-    state.store.list_accounts()
+pub(crate) async fn account_list(state: State<'_, AppState>) -> Result<Vec<Account>> {
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.list_accounts())
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
@@ -225,8 +228,10 @@ pub(crate) async fn baidu_oauth_connect(
 
 /// Whether Google Drive or OneDrive can sign in through the browser (an OAuth app is configured).
 #[tauri::command]
-pub(crate) fn oauth_available(provider: String) -> bool {
-    crate::oauth::is_available(&provider)
+pub(crate) async fn oauth_available(provider: String) -> Result<bool> {
+    tokio::task::spawn_blocking(move || crate::oauth::is_available(&provider))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))
 }
 
 /// Sign in to Google Drive or OneDrive in the browser; with `account_id`, reconnect that account.

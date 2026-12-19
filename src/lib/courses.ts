@@ -129,17 +129,25 @@ export function buildCourses(files: MediaFile[], sources: MediaSource[]): Course
     }
     for (const group of groups.values()) {
       const chapters = new Map<string, Chapter>();
-      const ordered = [...group.files].sort((left, right) => {
-        const a = [...left.chapterPath, left.file.displayName];
-        const b = [...right.chapterPath, right.file.displayName];
-        for (let index = 0; index < Math.min(a.length, b.length); index++) {
-          // Handouts, code and other side folders come after the lessons.
-          const side = Number(COURSE_PARTS.test(a[index])) - Number(COURSE_PARTS.test(b[index]));
-          const order = side || collator.compare(sortKey(a[index]), sortKey(b[index]));
-          if (order) return order;
-        }
-        return a.length - b.length;
-      });
+      const ordered = group.files
+        .map((entry) => {
+          const parts = [...entry.chapterPath, entry.file.displayName];
+          return {
+            entry,
+            keys: parts.map((part) => ({ side: Number(COURSE_PARTS.test(part)), key: sortKey(part) })),
+          };
+        })
+        .sort((left, right) => {
+          const a = left.keys;
+          const b = right.keys;
+          for (let index = 0; index < Math.min(a.length, b.length); index++) {
+            // Handouts, code and other side folders come after the lessons.
+            const order = a[index].side - b[index].side || collator.compare(a[index].key, b[index].key);
+            if (order) return order;
+          }
+          return a.length - b.length;
+        })
+        .map(({ entry }) => entry);
       const materialChapters = new Map<string, Chapter>();
       for (const { file, chapterPath } of ordered) {
         const path = chapterPath.filter((name) => !WRAPPER.test(name));

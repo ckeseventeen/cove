@@ -221,17 +221,21 @@ pub fn run() {
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
                 )
             {
-                if matches!(event, tauri::WindowEvent::Resized(_)) {
+                let resized = matches!(event, tauri::WindowEvent::Resized(_));
+                if resized {
                     window.app_handle().state::<AppState>().player.layout(window);
                     // Entering or leaving full screen is a resize.
                     if let Some(main) = window.app_handle().get_webview_window("main") {
                         player::sync_menu(&main, video_ui_visible(window.app_handle()));
                     }
                 }
-                if let Some(controls) = window.app_handle().get_webview_window("player-controls") {
-                    if controls.is_visible().unwrap_or(false) {
-                        if let Some(main) = window.app_handle().get_webview_window("main") {
-                            let _ = player::attach_controls_window(&main, &controls);
+                // On macOS, addChildWindow keeps the controls anchored during window drags.
+                if resized || cfg!(not(target_os = "macos")) {
+                    if let Some(controls) = window.app_handle().get_webview_window("player-controls") {
+                        if controls.is_visible().unwrap_or(false) {
+                            if let Some(main) = window.app_handle().get_webview_window("main") {
+                                let _ = player::attach_controls_window(&main, &controls);
+                            }
                         }
                     }
                 }

@@ -176,9 +176,9 @@ pub fn list(state: &AppState) -> Vec<Progress> {
 
 /// The download worker: one file at a time, for as long as the app runs.
 pub fn start(app: AppHandle) {
-    let state = app.state::<AppState>();
-    prune_orphans(&state.store);
     tauri::async_runtime::spawn(async move {
+        let store = std::sync::Arc::clone(&app.state::<AppState>().store);
+        let _ = tokio::task::spawn_blocking(move || prune_orphans(&store)).await;
         loop {
             let next = QUEUE.lock().pop_front();
             let Some(file_id) = next else {
