@@ -262,10 +262,10 @@ pub fn run() {
                 // Closing a video still only leaves the video, as on macOS.
                 if cfg!(not(target_os = "macos")) {
                     tauri::async_runtime::spawn(async move {
-                        let leaving_video = video_ui_visible(&app_handle);
-                        stop_playback(&app_handle).await;
-                        if !leaving_video {
-                            app_handle.exit(0);
+                        if video_ui_visible(&app_handle) {
+                            stop_playback(&app_handle).await;
+                        } else {
+                            quit(&app_handle).await;
                         }
                     });
                     return;
@@ -303,10 +303,25 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 let state = app_handle.state::<AppState>();
                 save_current_progress(&state);
+                // Quitting some other way (signing out of Windows) left libmpv running;
+                // calling destroy_player on the main thread or letting DLL unload run can hang.
+                #[cfg(windows)]
+                if state.player.is_started() {
+                    player::end_process();
+                }
                 state.player.cleanup();
             }
             _ => {}
         });
+}
+
+/// Quit Cove (Windows: closing the library window or 文件 › 退出): stop playback, saving its
+/// progress, and end libmpv before the process exits.
+pub(crate) async fn quit(app_handle: &tauri::AppHandle) {
+    stop_playback(app_handle).await;
+    #[cfg(windows)]
+    app_handle.state::<AppState>().player.shutdown().await;
+    app_handle.exit(0);
 }
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {

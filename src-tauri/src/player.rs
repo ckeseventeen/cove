@@ -107,7 +107,7 @@ mod native {
 
 pub use native::{attach_controls_window, detach_controls_window, is_available, is_floating, set_floating, sync_menu};
 #[cfg(windows)]
-pub use native::show_owner_active;
+pub use native::{end_process, show_owner_active};
 use native::{ipc_connect, runtime_dir, IpcStream};
 
 /// mpv's settings on every system; each adds where it draws, its control channel and its log.
@@ -503,6 +503,30 @@ impl PlayerController {
         if let Some(view) = *self.native_view.lock() {
             let _ = window.run_on_main_thread(move || native::view_layout(view));
         }
+    }
+
+    /// End libmpv before Cove quits; if it does not end within a few seconds, Cove ends at once.
+    #[cfg(windows)]
+    pub async fn shutdown(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let Some(handle) = self.native_handle.lock().take() else {
+            return;
+        };
+        let view = self.native_view.lock().take();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || native::destroy_player(handle, view)),
+        )
+        .await;
+        if !matches!(ended, Ok(Ok(()))) {
+            native::end_process();
+        }
+    }
+
+    /// Whether libmpv was started and is still running (Windows quits end it first).
+    #[cfg(windows)]
+    pub fn is_started(&self) -> bool {
+        self.native_handle.lock().is_some()
     }
 
     /// Tear down libmpv and remove the IPC socket when the app exits so resources do not leak.

@@ -18,7 +18,7 @@ Cove 的 Windows 版与 Mac 版共用同一套界面和绝大部分 Rust 代码�
 | 菜单 | 系统菜单栏 | 主窗口的菜单栏（文件 / 编辑 / 查看 / 控制 / 帮助），F11 全屏；视频全屏和小窗时隐藏 |
 | 菜单快捷键 | 菜单栏直接响应 | WebView2 有焦点时菜单栏收不到按键，由页面把快捷键交给 `menu_shortcut`（`windowsMenuShortcut`，`src/lib/platform.ts`），效果与点菜单相同 |
 | 隐藏文件 | 以 `.` 开头 | 另外不显示带“隐藏”或“系统”属性的项（`$Recycle.Bin`、`System Volume Information` 等），与资源管理器一致 |
-| 关闭窗口 | 播放音乐时隐藏窗口继续播放 | 播放视频时回到资料库（与 Mac 相同）；否则退出 Cove（Windows 没有 Dock 可以找回窗口），先保存进度 |
+| 关闭窗口 | 播放音乐时隐藏窗口继续播放 | 播放视频时回到资料库（与 Mac 相同）；否则退出 Cove（Windows 没有 Dock 可以找回窗口），先保存进度，再在非主线程结束 libmpv：带着 libmpv 的线程退出会卡在卸载 libmpv-2.dll，Cove.exe 留在任务管理器里；3 秒内结束不了就直接终止进程 |
 | 本地路径 | `/Users/me/影视` | 资料库里写作 `/C:/Users/me/影视`，`/` 列出各个磁盘（`paths.rs`） |
 
 界面上：快捷键显示和按键都把 ⌘ 换成 Ctrl（`src/lib/platform.ts`）；文件中“上一级”用 Alt+↑；返回 / 前进另有 Alt+← / Alt+→ 和鼠标侧键；WebView2 自带的 F5 / Ctrl+R 刷新、Ctrl+P 打印等浏览器快捷键被屏蔽（`blockBrowserKeys`）；滚动条只在指针移到可滚动区域上时显示；“拷贝”“显示”菜单写作“复制”“查看”；字体用 Segoe UI 与微软雅黑，正文 14px（Windows 11 的正文字号，比 Mac 大一号）；标题栏是系统自带的，播放视频时（键盘在控制层窗口上）仍显示为激活（`show_owner_active`）；“本地磁盘”根目录按系统给出的顺序：个人文件夹在前，然后是各盘符；“钥匙串”“访达”“这台 Mac”等字样换成 Windows 的说法。
