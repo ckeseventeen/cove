@@ -1,8 +1,14 @@
 use super::*;
 use std::os::unix::net::UnixListener;
 
+fn test_socket_path(tag: &str) -> PathBuf {
+    // macOS sockaddr_un.sun_path is limited to 104 bytes; keep test socket paths well under it.
+    let id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    native::runtime_dir().join(format!("cove-{tag}-{id}.sock"))
+}
+
 fn server(lines: Vec<Value>) -> (PathBuf, std::thread::JoinHandle<()>) {
-    let path = std::env::temp_dir().join(format!("nimbus-ipc-{}.sock", uuid::Uuid::new_v4()));
+    let path = test_socket_path("ipc");
     let listener = UnixListener::bind(&path).unwrap();
     let thread = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
@@ -116,7 +122,7 @@ fn found_chinese_subtitles_replace_only_a_foreign_or_missing_track() {
 
 #[test]
 fn failed_media_returns_immediately_on_idle_active() {
-    let path = std::env::temp_dir().join(format!("nimbus-ipc-fail-{}.sock", uuid::Uuid::new_v4()));
+    let path = test_socket_path("fail");
     let listener = UnixListener::bind(&path).unwrap();
     let thread = std::thread::spawn(move || {
         // First loop iteration sees idle-active = false, then second sees idle-active = true.
@@ -148,7 +154,7 @@ fn failed_media_returns_immediately_on_idle_active() {
 
 #[test]
 fn read_status_populates_subtitle_delay_and_scale() {
-    let path = std::env::temp_dir().join(format!("nimbus-ipc-sub-{}.sock", uuid::Uuid::new_v4()));
+    let path = test_socket_path("sub");
     let listener = UnixListener::bind(&path).unwrap();
     let thread = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
