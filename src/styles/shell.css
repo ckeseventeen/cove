@@ -591,11 +591,18 @@ button.th:hover {
     background: #2c2c2e;
   }
 }
+.sheet > form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
 .sheet-header {
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 18px 20px 0;
+  flex-shrink: 0;
 }
 .sheet-title {
   font-size: var(--text-title3);
@@ -616,7 +623,8 @@ button.th:hover {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 0 20px 18px;
+  padding: 12px 20px 18px;
+  flex-shrink: 0;
 }
 .sheet-footer .spacer {
   flex: 1;
@@ -635,6 +643,14 @@ button.th:hover {
 .form-grid > label {
   color: var(--label);
   text-align: right;
+}
+.form-grid > label.top {
+  align-self: start;
+  padding-top: 6px;
+}
+.form-grid > .segmented:not(.stretch),
+.form-grid > .popup {
+  justify-self: start;
 }
 .form-note {
   margin-top: 12px;

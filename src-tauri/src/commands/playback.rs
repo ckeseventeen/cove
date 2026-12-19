@@ -129,6 +129,7 @@ async fn open_native(
     // Subtitle files beside the video arrive once found, without holding up playback.
     if show_video {
         tauri::async_runtime::spawn(crate::sidecar_subtitles::load(window.app_handle().clone(), file.id.clone()));
+        tauri::async_runtime::spawn(crate::ai_subtitles::maybe_auto_start(window.app_handle().clone(), file.id.clone()));
     }
     Ok(())
 }

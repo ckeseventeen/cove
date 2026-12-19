@@ -584,6 +584,7 @@ export type AiSubtitleSettings = {
   language: string;
   customBaseUrl: string;
   customModel: string;
+  autoGenerate: boolean;
   savedKeys: Record<string, boolean>;
 };
 export type AiSubtitleSettingsPatch = {
@@ -593,6 +594,7 @@ export type AiSubtitleSettingsPatch = {
   language?: string;
   customBaseUrl?: string;
   customModel?: string;
+  autoGenerate?: boolean;
   apiKeys?: Record<string, string>;
 };
 
@@ -625,10 +627,11 @@ export async function getAiSubtitleSettings(): Promise<AiSubtitleSettings> {
   return {
     provider: "siliconflow",
     mode: "translate_zh",
-    scope: "preview",
+    scope: "full",
     language: "auto",
     customBaseUrl: "",
     customModel: "",
+    autoGenerate: true,
     savedKeys: {},
   };
 }

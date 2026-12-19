@@ -319,6 +319,13 @@ export function VideoOverlay() {
           delete copy[next.fileId];
           return copy;
         });
+        if (next.stage === "completed" && currentId.current === next.fileId) {
+          void getCachedAiSubtitles(next.fileId)
+            .then((path) => {
+              if (currentId.current === next.fileId) setCachedSrt(path);
+            })
+            .catch(() => undefined);
+        }
         if (next.stage === "cancelled") {
           setAiErrors((prev) => {
             if (!prev[next.fileId]) return prev;
