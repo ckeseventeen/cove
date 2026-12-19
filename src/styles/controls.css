@@ -41,6 +41,12 @@
 .btn.prominent:active:not(:disabled) {
   background: var(--accent-pressed);
 }
+.btn.prominent:disabled {
+  background: color-mix(in srgb, var(--accent) 45%, var(--fill));
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.72);
+  opacity: 1;
+}
 .btn.destructive {
   color: var(--red);
 }

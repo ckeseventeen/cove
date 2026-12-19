@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { FileType2, Film, LoaderCircle, Play, Plus } from "lucide-react";
 import type { Route } from "../app/navigation";
 import type { Library } from "../app/useLibrary";
-import { courseProgress } from "../lib/courses";
+import { courseProgress, lessonLabel } from "../lib/courses";
 import { CourseCover, courseStatus, usePlayLesson } from "./CoursesView";
 import { formatRelative, formatRemaining } from "../lib/format";
 import {
@@ -140,7 +140,12 @@ export function HomeView({ library, notify, onNavigate, onOpenWork, onAddStorage
                 <span className="resume-text">
                   <span className="resume-title truncate">{course.title}</span>
                   <span className="resume-detail truncate">
-                    第 {course.lessons.indexOf(progress.next!) + 1} 节 · {progress.next!.displayName.replace(/\.[^.]+$/, "")}
+                    {(() => {
+                      const nextText = lessonLabel(progress.next!.displayName.replace(/\.[^.]+$/, "")).text;
+                      return /^第[零一二两三四五六七八九十百\d]+[章节讲课]/.test(nextText)
+                        ? nextText
+                        : `第 ${course.lessons.indexOf(progress.next!) + 1} 节 · ${nextText}`;
+                    })()}
                   </span>
                   <span className="progress">
                     <span style={{ width: `${(progress.finished.size / Math.max(course.lessons.length, 1)) * 100}%` }} />

@@ -895,6 +895,15 @@ function createDemoPlayer() {
         running: true,
         duration: 150 + (seed % 90),
         volume: status.volume || idle.volume,
+        tracks:
+          file.mediaKind === "music"
+            ? []
+            : [
+                { id: 1, kind: "audio", title: "国语 5.1", language: "chi", selected: true },
+                { id: 2, kind: "audio", title: "原声", language: "und", selected: false },
+                { id: 1, kind: "sub", title: "中英双语", language: "zh", selected: true },
+                { id: 2, kind: "sub", title: "English", language: "eng", selected: false },
+              ],
       };
       window.clearInterval(timer);
       timer = window.setInterval(tick, 500);
@@ -918,6 +927,16 @@ function createDemoPlayer() {
       if (action === "speed") status.speed = value ?? 1;
       if (action === "sub_delay") status.subDelay = Math.max(-60, Math.min(60, value ?? 0));
       if (action === "sub_scale") status.subScale = Math.max(0.5, Math.min(2.5, value ?? 1));
+      if (action === "subtitle") {
+        status.tracks = status.tracks.map((track) =>
+          track.kind === "sub" ? { ...track, selected: track.id === value } : track,
+        );
+      }
+      if (action === "audio") {
+        status.tracks = status.tracks.map((track) =>
+          track.kind === "audio" ? { ...track, selected: track.id === value } : track,
+        );
+      }
       if (action.startsWith("seek")) {
         status.position = Math.min(status.position, status.duration);
         status.eofReached = status.position >= status.duration;

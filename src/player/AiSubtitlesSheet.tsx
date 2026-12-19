@@ -182,7 +182,7 @@ export function AiSubtitlesSheet({
               className="field"
               type="password"
               value={apiKey}
-              placeholder={hasSavedKey ? "已在钥匙串中保存（留空则沿用，输入可更新）" : selected.placeholder}
+              placeholder={hasSavedKey ? `已在${SYSTEM.keychain}中保存（留空则沿用，输入可更新）` : selected.placeholder}
               autoComplete="off"
               data-autofocus={!hasSavedKey ? true : undefined}
               onChange={(event) => setApiKey(event.target.value)}

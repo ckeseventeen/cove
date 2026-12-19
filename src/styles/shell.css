@@ -56,6 +56,18 @@ html[data-native-vibrancy] .sidebar {
   padding-bottom: 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--label-tertiary) transparent;
+}
+.sidebar-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.sidebar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: var(--label-tertiary);
 }
 .sidebar-section + .sidebar-section {
   margin-top: 12px;
@@ -854,4 +866,8 @@ button.th:hover {
   --separator: rgba(255, 255, 255, 0.14);
   --slider-fill: rgba(255, 255, 255, 0.85);
   --slider-track: rgba(255, 255, 255, 0.25);
+}
+.window[data-now-playing] .toolbar .icon-btn[aria-pressed="true"] {
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
 }

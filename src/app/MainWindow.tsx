@@ -345,6 +345,7 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
       ArrowLeft: "cove.previous",
       ArrowUp: "cove.volume-up",
       ArrowDown: "cove.volume-down",
+      "/": "cove.help",
     };
     const onKey = (event: KeyboardEvent) => {
       if (player.isVideo) return;

@@ -25,6 +25,7 @@ html.video-window {
   --material-bg: rgba(40, 40, 42, 0.8);
   --menu-bg: rgba(38, 38, 40, 0.86);
   --accent: #0a84ff;
+  --on-accent: #ffffff;
   --focus-ring: rgba(10, 132, 255, 0.55);
   --red: #ff453a;
   --green: #32d74b;
@@ -34,7 +35,7 @@ html.video-window {
 }
 
 .video-overlay {
-  --hud-width: min(620px, calc(100vw - 48px));
+  --hud-width: min(680px, calc(100vw - 48px));
   position: relative;
   width: 100vw;
   height: 100vh;
@@ -333,7 +334,7 @@ html.video-window {
 }
 
 /* Collapse text labels before the HUD narrows enough for buttons to touch center controls */
-@media (max-width: 700px) {
+@media (max-width: 760px) {
   .hud-text-label {
     display: none;
   }
@@ -531,4 +532,31 @@ html.video-window {
 }
 .hud-chip-btn:hover {
   background: rgba(255, 255, 255, 0.28);
+}
+
+.speed-panel {
+  width: min(196px, calc(100vw - 48px));
+}
+
+html.video-window .sheet-body,
+html.video-window .episode-list,
+html.video-window .episode-grid {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+}
+html.video-window ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+html.video-window ::-webkit-scrollbar-track,
+html.video-window ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+html.video-window ::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28) padding-box;
+}
+html.video-window ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.42) padding-box;
 }
