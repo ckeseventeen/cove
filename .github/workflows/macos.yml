@@ -1,0 +1,88 @@
+# Builds the Apple Silicon macOS app bundle (Cove_<version>_aarch64.zip) on a macOS arm64 runner.
+# Start it from the Actions tab (macOS › Run workflow) or by pushing a v* tag; the archive is
+# attached to the run as the Cove-macOS-arm64 artifact, and for a tag also to that tag's GitHub
+# Release. No personal keys are built in (enter them in Settings › Services at runtime).
+name: macOS
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # to publish the Release for a v* tag
+
+jobs:
+  bundle:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install libmpv
+        run: |
+          brew install mpv
+          MPV_PREFIX="$(brew --prefix)"
+          test -f "$MPV_PREFIX/include/mpv/client.h"
+          test -e "$MPV_PREFIX/lib/libmpv.dylib"
+          echo "NIMBUS_MPV_PREFIX=$MPV_PREFIX" >> "$GITHUB_ENV"
+
+      - run: npm ci
+
+      - run: npm test
+
+      - run: npm run build
+
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Bundle and sign Cove.app
+        run: npm run bundle:mac
+
+      - name: Package Cove.app
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          mkdir -p dist-mac
+          ARCHIVE="dist-mac/Cove_${VERSION}_aarch64.zip"
+          ditto -c -k --sequesterRsrc --keepParent \
+            src-tauri/target/release/bundle/macos/Cove.app "$ARCHIVE"
+          # Smoke-verify that unpacking the zip preserves symlinks and the ad-hoc signature.
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          ditto -x -k "$ARCHIVE" "$VERIFY_DIR"
+          codesign --verify --deep --strict "$VERIFY_DIR/Cove.app"
+          ls -lh "$ARCHIVE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cove-macOS-arm64
+          path: dist-mac/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+      # A tag's archive also goes on its Release, shown on the repository's front page.
+      # Handles concurrent creation with windows.yml by falling back to upload --clobber.
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="$(ls dist-mac/*.zip | head -n 1)"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ARCHIVE" \
+              --title "Cove $GITHUB_REF_NAME" --generate-notes \
+              || gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+          fi
