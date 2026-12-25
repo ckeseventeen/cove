@@ -144,7 +144,10 @@ export function MovieDetailSheet({ work, metadata: initial, onClose, onMetadata,
   const folder = containingFolder(work.files[0]);
 
   return (
-    <Sheet onClose={onClose} label={`${title} 简介`} width={780} centered className="sheet detail-sheet">
+    <Sheet onClose={onClose} label={`${title} 简介`} width={820} centered className="sheet detail-sheet">
+      <div className="detail-backdrop" aria-hidden="true">
+        {metadata?.posterUrl && <img src={metadata.posterUrl} alt="" />}
+      </div>
       <button className="icon-btn detail-close" aria-label="关闭" title="关闭" onClick={onClose}>
         <X size={15} />
       </button>
@@ -169,7 +172,7 @@ export function MovieDetailSheet({ work, metadata: initial, onClose, onMetadata,
             {metadata?.genres.length ? <span>{metadata.genres.slice(0, 3).join(" · ")}</span> : null}
           </p>
           <div className="detail-actions">
-            <button className="btn prominent large" data-autofocus disabled={!primary} onClick={() => primary && play(primary)}>
+            <button className="btn prominent large capsule" data-autofocus disabled={!primary} onClick={() => primary && play(primary)}>
               {primary && player.openingId === primary.id ? <LoaderCircle className="spin" size={14} /> : <Play size={13} fill="currentColor" strokeWidth={0} />}
               {primaryLabel}
             </button>

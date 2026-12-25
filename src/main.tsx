@@ -1,7 +1,8 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { MainWindow } from "./app/MainWindow";
-import { installWindowBehaviour, installWindowsMenuKeys } from "./lib/native";
+import { applyAppearance, loadAccent, loadThemeMode, subscribeAppearanceStorage } from "./lib/appearance";
+import { installWindowBehaviour, installWindowsMenuKeys, setNativeWindowTheme } from "./lib/native";
 import { demoEnabled, installUiZoom, openNativePlayer } from "./lib/nimbus";
 import { VideoOverlay } from "./player/VideoOverlay";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
@@ -20,6 +21,12 @@ const videoWindow = query.has("player-controls");
 const readerWindow = query.has("reader");
 if (videoWindow) document.documentElement.classList.add("video-window");
 if (readerWindow) document.documentElement.classList.add("reader-window");
+const syncAppearance = (mode = loadThemeMode(), accent = loadAccent()) => {
+  applyAppearance(mode, accent, { pinDark: videoWindow });
+  if (!videoWindow) setNativeWindowTheme(mode);
+};
+syncAppearance();
+subscribeAppearanceStorage(syncAppearance);
 installWindowBehaviour({ vibrancy: !videoWindow && !readerWindow });
 // A reader zooms its pages, not the interface.
 if (!readerWindow) installUiZoom();

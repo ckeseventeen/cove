@@ -2,9 +2,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu } from "@tauri-apps/api/menu";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isWindows, platform, windowsMenuShortcut } from "./platform";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/** Keep native macOS vibrancy / Windows title bar caption colors aligned with the chosen theme. */
+export function setNativeWindowTheme(mode: "system" | "light" | "dark") {
+  if (!isTauri()) return;
+  void getCurrentWindow()
+    .setTheme(mode === "system" ? null : mode)
+    .catch(() => undefined);
+}
 
 export type MenuEntry =
   | {

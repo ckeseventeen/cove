@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { Search, X } from "lucide-react";
+import { ChevronDown, Search, X } from "lucide-react";
 
 /* Slider — one seek per gesture; keyboard and accessibility changes commit immediately. */
 type SliderProps = {
@@ -109,6 +109,7 @@ export function Popup<T extends string>({ value, options, onChange, ariaLabel, b
           </option>
         ))}
       </select>
+      <ChevronDown size={14} className="popup-chevron" aria-hidden="true" />
     </span>
   );
 }
@@ -120,16 +121,18 @@ type SearchFieldProps = {
   placeholder?: string;
   ariaLabel?: string;
   small?: boolean;
+  hint?: string;
   onKeyDown?: (event: React.KeyboardEvent<HTMLInputElement>) => void;
   style?: CSSProperties;
 };
 
 export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField(
-  { value, onChange, placeholder = "搜索", ariaLabel, small, onKeyDown, style },
+  { value, onChange, placeholder = "搜索", ariaLabel, small, hint, onKeyDown, style },
   ref,
 ) {
+  const showHint = !!hint && !value;
   return (
-    <div className={`search-field ${small ? "small" : ""}`} style={style}>
+    <div className={`search-field ${small ? "small" : ""} ${showHint ? "has-hint" : ""}`} style={style}>
       <Search size={13} />
       <input
         ref={ref}
@@ -150,6 +153,11 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           onKeyDown?.(event);
         }}
       />
+      {showHint && (
+        <kbd className="search-hint" aria-hidden="true">
+          {hint}
+        </kbd>
+      )}
       {value && (
         <button type="button" className="clear" aria-label="清除" tabIndex={-1} onClick={() => onChange("")}>
           <X size={10} strokeWidth={3} />
