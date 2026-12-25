@@ -1,12 +1,16 @@
 //! The menu bar: the macOS one, or on Windows the library window's. Custom items emit
 //! `menu-action` events handled by the web windows.
+use tauri::{AppHandle, Emitter, Manager};
+#[cfg(target_os = "macos")]
 use tauri::{
     menu::{AboutMetadata, IsMenuItem, Menu, PredefinedMenuItem, Submenu},
-    AppHandle, Emitter, Manager, Wry,
+    Wry,
 };
 
-const MAC: bool = cfg!(target_os = "macos");
+#[cfg(target_os = "macos")]
+const MAC: bool = true;
 
+#[cfg(target_os = "macos")]
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let item = |id: &str, text: &str, accelerator: Option<&str>| {
         let mut builder = tauri::menu::MenuItemBuilder::with_id(id, text);

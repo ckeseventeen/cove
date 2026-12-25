@@ -310,14 +310,8 @@ pub fn is_floating() -> bool {
     FLOATING.lock().is_some()
 }
 
-/// The window's menu bar stays out of a video in full screen or the mini-player, where only the
-/// picture shows; the library keeps it, even in full screen, so F11 is always on screen.
-pub fn sync_menu(window: &WebviewWindow, video: bool) {
-    let bare = video && (is_floating() || window.is_fullscreen().unwrap_or(false));
-    if window.is_menu_visible().unwrap_or(bare) == bare {
-        let _ = if bare { window.hide_menu() } else { window.show_menu() };
-    }
-}
+/// Windows uses a frameless unified titlebar with a popup menu, so there is no native menu bar to toggle.
+pub fn sync_menu(_window: &WebviewWindow, _video: bool) {}
 
 /// The part of the window's screen not taken by the taskbar, in physical pixels.
 fn work_area(window: &WebviewWindow) -> Result<RECT> {

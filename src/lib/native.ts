@@ -160,6 +160,13 @@ function blockBrowserKeys() {
  * runs them as if clicked. A control that used the key itself (arrows in Files) keeps it, and
  * arrows stay the text field's while one is focused.
  */
+/** Invoke a backend menu command (used by Windows keyboard shortcuts and the frameless app menu). */
+export function triggerMenuShortcut(id: string): boolean {
+  if (!isTauri()) return false;
+  void invoke("menu_shortcut", { id }).catch(() => undefined);
+  return true;
+}
+
 export function installWindowsMenuKeys() {
   if (!isWindows || !isTauri()) return;
   window.addEventListener("keydown", (event) => {
@@ -167,7 +174,7 @@ export function installWindowsMenuKeys() {
     const id = windowsMenuShortcut(event);
     if (!id || (event.key.startsWith("Arrow") && isEditableTarget(event.target))) return;
     event.preventDefault();
-    void invoke("menu_shortcut", { id }).catch(() => undefined);
+    triggerMenuShortcut(id);
   });
 }
 

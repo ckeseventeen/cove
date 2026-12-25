@@ -85,16 +85,12 @@ pub fn run() {
                 tauri::WebviewWindowBuilder::from_config(app.handle(), &window)?.build()?;
             }
             ui_zoom::apply(app.handle());
-            let menu = menu::build(app.handle())?;
-            // On Windows the menu belongs to the library window, not to every window (the video
-            // controls and readers have none).
             #[cfg(target_os = "macos")]
-            app.set_menu(menu)?;
-            #[cfg(not(target_os = "macos"))]
-            if let Some(main) = app.get_webview_window("main") {
-                main.set_menu(menu)?;
+            {
+                let menu = menu::build(app.handle())?;
+                app.set_menu(menu)?;
+                app.on_menu_event(|app, event| menu::handle(app, event.id().as_ref()));
             }
-            app.on_menu_event(|app, event| menu::handle(app, event.id().as_ref()));
             now_playing::install(app.handle().clone());
             documents::install(app.handle().clone());
             auto_scan::start(app.handle().clone());

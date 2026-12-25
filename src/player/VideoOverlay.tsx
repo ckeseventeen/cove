@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Captions, ListVideo, LoaderCircle, Pause, PictureInPicture2, Play, Sparkles, Trash2, Volume1, Volume2, VolumeX } from "lucide-react";
+import { Captions, ChevronLeft, ListVideo, LoaderCircle, Pause, PictureInPicture2, Play, Sparkles, Trash2, Volume1, Volume2, VolumeX } from "lucide-react";
 import { buildMovieWorks, cleanWorkTitle, compareSeasons, displayTitleOf, episodeLabel, episodeNumberOf, episodeOf, lookupNameOf, seasonLabel, seasonOf, videoQueue } from "../lib/media";
 import { formatClock } from "../lib/format";
 import { isEditableTarget, onMenuAction, showContextMenu, type MenuEntry } from "../lib/native";
-import { onlyPrimaryKey, shortcutLabel } from "../lib/platform";
+import { isWindows, onlyPrimaryKey, shortcutLabel } from "../lib/platform";
 import {
   cancelAiSubtitles,
   controlPlayer,
@@ -46,6 +46,7 @@ import {
 import { Slider } from "../ui/controls";
 import { MenuHost } from "../ui/MenuHost";
 import { isModalOpen, useTopmostEscape } from "../ui/Sheet";
+import { WindowControls } from "../ui/WindowControls";
 import { AiSubtitlesSheet } from "./AiSubtitlesSheet";
 import { EMPTY_STATUS } from "./statusStore";
 
@@ -824,6 +825,37 @@ export function VideoOverlay() {
           void controlPlayer("fullscreen");
         }}
       />
+
+      {isWindows && (
+        <div
+          className="video-winbar"
+          onMouseDown={(event) => {
+            if (event.button !== 0 || (event.target as Element).closest("button")) return;
+            if (event.detail === 2) void controlPlayer("fullscreen");
+            else void controlPlayer("drag_window");
+          }}
+          onPointerEnter={() => setInteracting(true)}
+          onPointerLeave={() => setInteracting(false)}
+        >
+          <button
+            type="button"
+            className="video-back-btn"
+            title="返回资料库 (Esc)"
+            aria-label="返回资料库"
+            onClick={() => void controlPlayer("stop")}
+          >
+            <ChevronLeft size={16} />
+            {!floating && <span>返回</span>}
+          </button>
+          <WindowControls
+            variant="video"
+            compact={floating}
+            onMinimize={() => void controlPlayer("minimize_window")}
+            onToggleMaximize={() => void controlPlayer("toggle_maximize_window")}
+            onClose={() => void controlPlayer("stop")}
+          />
+        </div>
+      )}
 
       <div className="video-title">
         <strong>{title}</strong>

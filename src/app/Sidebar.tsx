@@ -9,6 +9,7 @@ import {
   House,
   ListMusic,
   LoaderCircle,
+  Menu,
   Music,
   PanelLeft,
   Plus,
@@ -45,6 +46,7 @@ type Props = {
   onEditPlaylist: (id: string | null) => void;
   onWindowMouseDown: (event: React.MouseEvent) => void;
   onToggleSidebar: () => void;
+  onOpenAppMenu?: (event: React.MouseEvent) => void;
 };
 
 /** The automatic playlists show only once they hold songs. */
@@ -111,6 +113,7 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
     onEditPlaylist,
     onWindowMouseDown,
     onToggleSidebar,
+    onOpenAppMenu,
   },
   searchRef,
 ) {
@@ -136,9 +139,16 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
             <span className="sidebar-brand-name">Cove</span>
           </div>
         )}
-        <button className="icon-btn" title={`隐藏边栏 (${shortcutLabel("⌃⌘S")})`} aria-label="隐藏边栏" onClick={onToggleSidebar}>
-          <PanelLeft size={17} />
-        </button>
+        <div className="sidebar-header-actions">
+          {isWindows && onOpenAppMenu && (
+            <button className="icon-btn" title="菜单" aria-label="打开应用菜单" onClick={onOpenAppMenu}>
+              <Menu size={16} />
+            </button>
+          )}
+          <button className="icon-btn" title={`隐藏边栏 (${shortcutLabel("⌃⌘S")})`} aria-label="隐藏边栏" onClick={onToggleSidebar}>
+            <PanelLeft size={17} />
+          </button>
+        </div>
       </div>
       <div className="sidebar-search">
         <SearchField

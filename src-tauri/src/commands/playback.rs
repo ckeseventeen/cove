@@ -194,6 +194,31 @@ pub(crate) async fn player_control(
         }
         return Ok(());
     }
+    if matches!(action.as_str(), "drag_window" | "minimize_window" | "toggle_maximize_window") {
+        let main = window
+            .app_handle()
+            .get_webview_window("main")
+            .unwrap_or_else(|| window.clone());
+        match action.as_str() {
+            "drag_window" => {
+                let _ = main.start_dragging();
+            }
+            "minimize_window" => {
+                let _ = main.minimize();
+            }
+            "toggle_maximize_window" => {
+                if main.is_fullscreen().unwrap_or(false) {
+                    let _ = main.set_fullscreen(false);
+                } else if main.is_maximized().unwrap_or(false) {
+                    let _ = main.unmaximize();
+                } else {
+                    let _ = main.maximize();
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
     if action == "controls_space" {
         state
             .player

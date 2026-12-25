@@ -52,6 +52,11 @@ html[data-native-vibrancy] .sidebar {
 .sidebar-header.with-brand {
   justify-content: space-between;
 }
+.sidebar-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
 .sidebar-brand {
   display: flex;
   align-items: center;
@@ -68,6 +73,11 @@ html[data-native-vibrancy] .sidebar {
   color: var(--on-accent);
   box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 32%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
+.sidebar-brand-mark.small {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
 .sidebar-brand-name {
   font-family: var(--font-display);
   font-size: 15.5px;
@@ -78,6 +88,12 @@ html[data-native-vibrancy] .sidebar {
 .sidebar-search {
   flex-shrink: 0;
   padding: 0 14px 12px;
+}
+html[data-platform="windows"] .sidebar-header {
+  padding: 0 8px 0 14px;
+}
+html[data-platform="windows"] .sidebar-search {
+  padding: 4px 12px 10px;
 }
 .sidebar-scroll {
   flex: 1;
@@ -976,4 +992,62 @@ button.th:hover {
 .window[data-now-playing] .toolbar .icon-btn[aria-pressed="true"] {
   background: rgba(255, 255, 255, 0.2);
   color: #fff;
+}
+
+/* Windows frameless unified titlebar controls */
+.toolbar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 4px;
+  pointer-events: none;
+}
+.toolbar-brand .sidebar-brand-name {
+  font-size: 14px;
+}
+.win-controls {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  height: var(--toolbar-height);
+  margin-left: 4px;
+}
+.win-btn {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 100%;
+  border-radius: 0;
+  color: var(--label-secondary);
+  transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease);
+}
+.win-btn:hover {
+  background: var(--fill-hover);
+  color: var(--label);
+}
+.win-btn:active {
+  background: var(--fill-pressed);
+}
+.win-btn.close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+.win-btn.close:active {
+  background: #c50f1f;
+  color: #ffffff;
+}
+.window[data-now-playing] .win-btn {
+  color: rgba(255, 255, 255, 0.82);
+}
+.window[data-now-playing] .win-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+.window[data-now-playing] .win-btn.close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+.window[data-now-playing] .win-btn.close:active {
+  background: #c50f1f;
+  color: #ffffff;
 }

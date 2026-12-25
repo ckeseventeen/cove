@@ -130,16 +130,16 @@ p {
   color: var(--label-tertiary);
 }
 
-/* Standard thin scrollbars across macOS, Windows, and web previews */
-.content,
-.sidebar-scroll,
-.sheet-body,
-.queue,
-.artist-list,
-.course-modules,
-.episode-list,
-.quicklook-body,
-.reader-scroll {
+/* Standard thin scrollbars on macOS and non-Windows previews */
+html:not([data-platform="windows"]) .content,
+html:not([data-platform="windows"]) .sidebar-scroll,
+html:not([data-platform="windows"]) .sheet-body,
+html:not([data-platform="windows"]) .queue,
+html:not([data-platform="windows"]) .artist-list,
+html:not([data-platform="windows"]) .course-modules,
+html:not([data-platform="windows"]) .episode-list,
+html:not([data-platform="windows"]) .quicklook-body,
+html:not([data-platform="windows"]) .reader-scroll {
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
@@ -247,7 +247,7 @@ html[data-platform="windows"] {
   --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --font-mono: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
-  --toolbar-height: calc(52px / var(--ui-zoom, 1));
+  --toolbar-height: calc(44px / var(--ui-zoom, 1));
   --text-body: 14px;
   --text-callout: 13px;
   --text-subhead: 12px;
@@ -256,11 +256,37 @@ html[data-platform="windows"] {
 html[data-platform="windows"] .sidebar {
   background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 4%, var(--sidebar-bg)), var(--sidebar-bg) 36%);
 }
+html[data-platform="windows"] .toolbar {
+  padding-right: 0;
+}
 html[data-platform="windows"] .window[data-sidebar="hidden"] .toolbar {
   padding-left: 14px;
 }
-@supports not (scrollbar-color: auto) {
-  html[data-platform="windows"] :not(:hover)::-webkit-scrollbar-thumb {
-    background-color: transparent;
-  }
+html[data-platform="windows"] .page {
+  padding-top: 10px;
+}
+html[data-platform="windows"] ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+html[data-platform="windows"] ::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+html[data-platform="windows"] ::-webkit-scrollbar-track,
+html[data-platform="windows"] ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+html[data-platform="windows"] ::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: transparent padding-box;
+}
+html[data-platform="windows"] :hover::-webkit-scrollbar-thumb,
+html[data-platform="windows"] ::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb) padding-box;
+}
+html[data-platform="windows"] ::-webkit-scrollbar-thumb:active {
+  background: var(--scrollbar-thumb-hover) padding-box;
 }

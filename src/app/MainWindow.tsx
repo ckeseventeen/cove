@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronDown, ChevronLeft, ChevronRight, PanelLeft, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Menu, PanelLeft, Trash2 } from "lucide-react";
 import { workProgress, type MediaWork } from "../lib/media";
-import { isEditableTarget, isTauri, onMenuAction } from "../lib/native";
+import { isEditableTarget, isTauri, onMenuAction, showContextMenu, triggerMenuShortcut } from "../lib/native";
 import { isWindows, onlyPrimaryKey, shortcutLabel } from "../lib/platform";
 import { demoEnabled, type Account, type MediaFile, type MediaSource, type Playlist } from "../lib/nimbus";
 import { MusicDock } from "../player/MiniPlayer";
@@ -14,6 +14,7 @@ import { EmptyState } from "../ui/controls";
 import { MenuHost } from "../ui/MenuHost";
 import { isModalOpen } from "../ui/Sheet";
 import { Toasts, useToasts, type Notify } from "../ui/Toasts";
+import { WindowControls } from "../ui/WindowControls";
 import { AddStorageSheet } from "../views/AddStorageSheet";
 import { HelpView } from "../views/HelpView";
 import { HomeView } from "../views/HomeView";
@@ -442,6 +443,64 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
 
   const dockVisible = !!player.nowPlaying && !player.isVideo;
 
+  const runMenuCommand = (id: string) => {
+    if (!triggerMenuShortcut(id)) command.current(id);
+  };
+
+  const openAppMenu = (event: React.MouseEvent) => {
+    void showContextMenu(event, [
+      {
+        label: "文件",
+        submenu: [
+          { label: "添加存储…", action: () => runMenuCommand("cove.add-storage") },
+          { label: "新建文件夹", action: () => runMenuCommand("cove.new-folder") },
+          { label: "新建播放列表", action: () => runMenuCommand("cove.new-playlist") },
+          "separator",
+          { label: "设置…", action: () => runMenuCommand("cove.settings") },
+          "separator",
+          { label: "退出", action: () => runMenuCommand("cove.quit") },
+        ],
+      },
+      {
+        label: "查看",
+        submenu: [
+          { label: "首页", action: () => runMenuCommand("cove.go.home") },
+          { label: "影视", action: () => runMenuCommand("cove.go.movies") },
+          { label: "音乐", action: () => runMenuCommand("cove.go.music") },
+          { label: "文档", action: () => runMenuCommand("cove.go.documents") },
+          { label: "课程", action: () => runMenuCommand("cove.go.courses") },
+          "separator",
+          { label: "显示/隐藏边栏", action: () => runMenuCommand("cove.toggle-sidebar") },
+          { label: "歌词", action: () => runMenuCommand("cove.show-lyrics") },
+          { label: "待播清单", action: () => runMenuCommand("cove.show-queue") },
+          "separator",
+          { label: "实际大小", action: () => runMenuCommand("cove.zoom-reset") },
+          { label: "放大", action: () => runMenuCommand("cove.zoom-in") },
+          { label: "缩小", action: () => runMenuCommand("cove.zoom-out") },
+          "separator",
+          { label: "全屏", action: () => runMenuCommand("cove.fullscreen") },
+        ],
+      },
+      {
+        label: "控制",
+        submenu: [
+          { label: "播放/暂停", action: () => runMenuCommand("cove.play-pause") },
+          { label: "停止", action: () => runMenuCommand("cove.stop") },
+          { label: "下一首", action: () => runMenuCommand("cove.next") },
+          { label: "上一首", action: () => runMenuCommand("cove.previous") },
+          "separator",
+          { label: "增大音量", action: () => runMenuCommand("cove.volume-up") },
+          { label: "减小音量", action: () => runMenuCommand("cove.volume-down") },
+          "separator",
+          { label: "随机播放", action: () => runMenuCommand("cove.shuffle") },
+          { label: "重复", action: () => runMenuCommand("cove.repeat") },
+        ],
+      },
+      "separator",
+      { label: "Cove 帮助", action: () => runMenuCommand("cove.help") },
+    ]);
+  };
+
   return (
     <div
       className="window"
@@ -471,10 +530,27 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
         onEditPlaylist={setEditingPlaylist}
         onWindowMouseDown={windowMouseDown}
         onToggleSidebar={toggleSidebarView}
+        onOpenAppMenu={openAppMenu}
       />
       <div className="main">
         <header className="toolbar" data-tauri-drag-region onMouseDown={windowMouseDown}>
           <div className="toolbar-group">
+            {!sidebarShown && isWindows && (
+              <>
+                <div className="toolbar-brand" aria-hidden="true">
+                  <span className="sidebar-brand-mark small">
+                    <svg width="13" height="13" viewBox="0 0 64 64" fill="none">
+                      <path d="M12 39c6-9 14-9 20 0s14 9 20 0" stroke="currentColor" strokeWidth="6.5" strokeLinecap="round" />
+                      <path d="M12 24c6-7 14-7 20 0s14 7 20 0" stroke="currentColor" strokeOpacity="0.68" strokeWidth="5.5" strokeLinecap="round" />
+                    </svg>
+                  </span>
+                  <span className="sidebar-brand-name">Cove</span>
+                </div>
+                <button className="icon-btn" title="菜单" aria-label="打开应用菜单" onClick={openAppMenu}>
+                  <Menu size={16} />
+                </button>
+              </>
+            )}
             {!sidebarShown && (
               <button className="icon-btn" title={`显示边栏 (${shortcutLabel("⌃⌘S")})`} aria-label="显示边栏" onClick={toggleSidebarView}>
                 <PanelLeft size={17} />
@@ -497,6 +573,7 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
                 返回资料库
               </button>
             )}
+            {isWindows && <WindowControls />}
           </div>
         </header>
         <div className="main-body">
