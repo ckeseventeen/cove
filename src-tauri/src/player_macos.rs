@@ -125,11 +125,9 @@ pub fn create_player(view: usize, ipc: &Path, log_path: &Path) -> Result<usize> 
     }
     // Cove owns the system media keys through MPRemoteCommandCenter; older or
     // differently built libmpv versions may not know this option, so it is optional.
-    for (name, value) in [("input-media-keys", "no")] {
-        let name = CString::new(name).expect("static option name");
-        let value = CString::new(value).expect("static option value");
-        unsafe { mpv_set_option_string(handle, name.as_ptr(), value.as_ptr()) };
-    }
+    let name = CString::new("input-media-keys").expect("static option name");
+    let value = CString::new("no").expect("static option value");
+    unsafe { mpv_set_option_string(handle, name.as_ptr(), value.as_ptr()) };
     let result = unsafe { mpv_initialize(handle) };
     if result < 0 {
         unsafe {

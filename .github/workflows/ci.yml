@@ -109,6 +109,12 @@ jobs:
 
       - run: npm run build
 
+      - name: Create placeholder libmpv resource for test build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/vendor | Out-Null
+          New-Item -ItemType File -Force src-tauri/vendor/libmpv-2.dll | Out-Null
+
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --tests -- -D warnings
