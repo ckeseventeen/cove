@@ -308,50 +308,113 @@ pub fn install(app: AppHandle) {
     }
 }
 
+struct OwnedShown {
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+    elapsed: f64,
+    playing: bool,
+    video: bool,
+}
+
+impl OwnedShown {
+    fn emit(&self) {
+        system::update(&Shown {
+            title: &self.title,
+            artist: &self.artist,
+            album: &self.album,
+            duration: self.duration,
+            elapsed: self.elapsed,
+            playing: self.playing,
+            video: self.video,
+        });
+    }
+}
+
+fn snapshot_shown(state: &Published) -> OwnedShown {
+    let info = state
+        .info
+        .as_ref()
+        .filter(|info| state.file_id.as_deref() == Some(info.file_id.as_str()));
+    let title = info
+        .map(|info| info.title.as_str())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&state.title)
+        .to_owned();
+    let elapsed = state.elapsed
+        + if state.playing {
+            state
+                .published_at
+                .map(|at| at.elapsed().as_secs_f64())
+                .unwrap_or_default()
+        } else {
+            0.0
+        };
+    OwnedShown {
+        title,
+        artist: info.map(|info| info.artist.as_str()).unwrap_or_default().to_owned(),
+        album: info.map(|info| info.album.as_str()).unwrap_or_default().to_owned(),
+        duration: state.duration,
+        elapsed,
+        playing: state.playing,
+        video: state.video,
+    }
+}
+
 /// Publish player progress. `describe` is only called when a new file starts.
 pub fn sync(status: &PlayerStatus, describe: impl FnOnce(&str) -> (String, bool)) {
-    let mut state = STATE.lock();
-    let Some(file_id) = status.file_id.as_deref() else {
-        if state.file_id.take().is_some() {
+    let (clear_art, shown) = {
+        let mut state = STATE.lock();
+        let Some(file_id) = status.file_id.as_deref() else {
+            if state.file_id.take().is_some() {
+                *state = Published::new();
+                drop(state);
+                system::clear();
+            }
+            return;
+        };
+        let mut clear_art = false;
+        if state.file_id.as_deref() != Some(file_id) {
+            let (title, video) = describe(file_id);
+            let info = state.info.take().filter(|info| info.file_id == file_id);
+            let artwork = state.artwork.take().filter(|(owner, _)| owner == file_id);
+            clear_art = artwork.is_none();
             *state = Published::new();
-            system::clear();
+            state.file_id = Some(file_id.to_owned());
+            state.title = title;
+            state.video = video;
+            state.info = info;
+            state.artwork = artwork;
+            state.revision = 1;
         }
-        return;
-    };
-    if state.file_id.as_deref() != Some(file_id) {
-        let (title, video) = describe(file_id);
-        let info = state.info.take().filter(|info| info.file_id == file_id);
-        let artwork = state.artwork.take().filter(|(owner, _)| owner == file_id);
-        if artwork.is_none() {
-            system::clear_artwork();
+        let playing = status.running && !status.paused && !status.eof_reached;
+        let expected = match (state.playing, state.published_at) {
+            (true, Some(at)) => state.elapsed + at.elapsed().as_secs_f64() * status.speed.max(0.25),
+            _ => state.elapsed,
+        };
+        let drifted = (status.position - expected).abs() > 1.5;
+        if state.published_revision == state.revision
+            && state.playing == playing
+            && (state.duration - status.duration).abs() < 0.5
+            && !drifted
+        {
+            (clear_art, None)
+        } else {
+            state.playing = playing;
+            state.duration = status.duration;
+            state.elapsed = status.position;
+            state.published_at = Some(Instant::now());
+            state.published_revision = state.revision;
+            (clear_art, Some(snapshot_shown(&state)))
         }
-        *state = Published::new();
-        state.file_id = Some(file_id.to_owned());
-        state.title = title;
-        state.video = video;
-        state.info = info;
-        state.artwork = artwork;
-        state.revision = 1;
-    }
-    let playing = status.running && !status.paused && !status.eof_reached;
-    let expected = match (state.playing, state.published_at) {
-        (true, Some(at)) => state.elapsed + at.elapsed().as_secs_f64() * status.speed.max(0.25),
-        _ => state.elapsed,
     };
-    let drifted = (status.position - expected).abs() > 1.5;
-    if state.published_revision == state.revision
-        && state.playing == playing
-        && (state.duration - status.duration).abs() < 0.5
-        && !drifted
-    {
-        return;
+    if clear_art {
+        system::clear_artwork();
     }
-    state.playing = playing;
-    state.duration = status.duration;
-    state.elapsed = status.position;
-    state.published_at = Some(Instant::now());
-    state.published_revision = state.revision;
-    publish(&state);
+    if let Some(shown) = shown {
+        shown.emit();
+    }
 }
 
 const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
@@ -430,58 +493,45 @@ async fn load_artwork(file_id: String, url: String) {
     let Some(prepared) = system::prepare_artwork(bytes).await else {
         return;
     };
-    let mut state = STATE.lock();
-    if state.file_id.as_deref() != Some(file_id.as_str())
-        && state.info.as_ref().map(|info| info.file_id.as_str()) != Some(file_id.as_str())
-    {
+    let shown = {
+        let mut state = STATE.lock();
+        if state.file_id.as_deref() != Some(file_id.as_str())
+            && state.info.as_ref().map(|info| info.file_id.as_str()) != Some(file_id.as_str())
+        {
+            drop(state);
+            system::discard_artwork(prepared);
+            return;
+        }
+        state.artwork = Some((file_id.clone(), url));
+        state.revision += 1;
+        let shown = if state.file_id.as_deref() == Some(file_id.as_str()) {
+            state.published_revision = state.revision;
+            Some(snapshot_shown(&state))
+        } else {
+            None
+        };
         drop(state);
-        system::discard_artwork(prepared);
-        return;
-    }
-    state.artwork = Some((file_id.clone(), url));
-    state.revision += 1;
-    system::commit_artwork(prepared);
-    if state.file_id.as_deref() == Some(file_id.as_str()) {
-        state.published_revision = state.revision;
-        publish(&state);
+        system::commit_artwork(prepared);
+        shown
+    };
+    if let Some(shown) = shown {
+        shown.emit();
     }
 }
 
 fn republish() {
-    let mut state = STATE.lock();
-    if state.file_id.is_some() && state.published_at.is_some() {
-        state.published_revision = state.revision;
-        publish(&state);
-    }
-}
-
-fn publish(state: &Published) {
-    let info = state
-        .info
-        .as_ref()
-        .filter(|info| state.file_id.as_deref() == Some(info.file_id.as_str()));
-    let title = info
-        .map(|info| info.title.as_str())
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or(&state.title);
-    let elapsed = state.elapsed
-        + if state.playing {
-            state
-                .published_at
-                .map(|at| at.elapsed().as_secs_f64())
-                .unwrap_or_default()
+    let shown = {
+        let mut state = STATE.lock();
+        if state.file_id.is_some() && state.published_at.is_some() {
+            state.published_revision = state.revision;
+            Some(snapshot_shown(&state))
         } else {
-            0.0
-        };
-    system::update(&Shown {
-        title,
-        artist: info.map(|info| info.artist.as_str()).unwrap_or_default(),
-        album: info.map(|info| info.album.as_str()).unwrap_or_default(),
-        duration: state.duration,
-        elapsed,
-        playing: state.playing,
-        video: state.video,
-    });
+            None
+        }
+    };
+    if let Some(shown) = shown {
+        shown.emit();
+    }
 }
 
 /// A button pressed in the system's player, or a media key.
@@ -516,7 +566,7 @@ fn remote_command(command: c_int, value: f64) {
 }
 
 #[tauri::command]
-pub(crate) fn now_playing_info(info: TrackInfo) {
+pub(crate) async fn now_playing_info(info: TrackInfo) {
     set_info(info);
 }
 

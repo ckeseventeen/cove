@@ -48,11 +48,16 @@ impl UiZoom {
         }
     }
 
-    fn save(&self, level: f64) -> Result<()> {
-        let staging = self.path.with_extension("json.tmp");
+    fn save_to(path: &Path, level: f64) -> Result<()> {
+        let staging = path.with_extension("json.tmp");
         std::fs::write(&staging, serde_json::to_vec(&serde_json::json!({ "zoom": level }))?)?;
-        std::fs::rename(&staging, &self.path)?;
+        std::fs::rename(&staging, path)?;
         Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn save(&self, level: f64) -> Result<()> {
+        Self::save_to(&self.path, level)
     }
 }
 
@@ -126,14 +131,13 @@ fn fit_min_size(window: &WebviewWindow, level: f64) {
     }
 }
 
-fn set(app: &AppHandle, level: f64) -> Result<UiZoomState> {
+fn set_memory_and_apply(app: &AppHandle, level: f64) -> (f64, UiZoomState) {
     let zoom = app.state::<UiZoom>();
     let level = nearest(level);
     *zoom.level.lock() = level;
     apply(app);
     let _ = app.emit("ui-zoom", level);
-    zoom.save(level)?;
-    Ok(zoom.state())
+    (level, zoom.state())
 }
 
 /// 显示 › 放大 (+1), 缩小 (−1) and 实际大小 (0).
@@ -141,9 +145,13 @@ pub fn step(app: &AppHandle, direction: i32) {
     let current = *app.state::<UiZoom>().level.lock();
     let next = stepped(current, direction);
     if next != current {
-        if let Err(error) = set(app, next) {
-            eprintln!("Cove could not remember the interface size: {error}");
-        }
+        let (level, _) = set_memory_and_apply(app, next);
+        let path = app.state::<UiZoom>().path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = UiZoom::save_to(&path, level) {
+                eprintln!("Cove could not remember the interface size: {error}");
+            }
+        });
     }
 }
 
@@ -153,8 +161,13 @@ pub fn ui_zoom_get(zoom: State<'_, UiZoom>) -> UiZoomState {
 }
 
 #[tauri::command]
-pub fn ui_zoom_set(level: f64, app: AppHandle) -> Result<UiZoomState> {
-    set(&app, level)
+pub async fn ui_zoom_set(level: f64, app: AppHandle) -> Result<UiZoomState> {
+    let (level, state) = set_memory_and_apply(&app, level);
+    let path = app.state::<UiZoom>().path.clone();
+    tokio::task::spawn_blocking(move || UiZoom::save_to(&path, level))
+        .await
+        .map_err(|error| crate::error::NimbusError::Internal(error.to_string()))??;
+    Ok(state)
 }
 
 #[cfg(test)]

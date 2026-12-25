@@ -4,8 +4,8 @@
 //! ("/Movies/a.mkv"), so it does not matter where the share happens to be reached.
 use std::{
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
-    time::Duration,
+    sync::{atomic::AtomicBool, Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -298,7 +298,12 @@ mod mount {
         let _guard = MOUNTING.lock().await;
         let root = unc(endpoint)?;
         // A connection made with older details would keep answering for the share.
-        sign_out(&root);
+        let root_for_out = root.clone();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || sign_out(&root_for_out)),
+        )
+        .await;
         sign_in(&root, user, password).await?;
         if !reachable(&root).await {
             return Err(invalid("已连接服务器，但无法读取这个共享"));
@@ -343,7 +348,7 @@ mod mount {
     /// Sign out of a removed share that Cove signed in to.
     pub fn forget(account_id: &str) {
         if let Some(root) = CONNECTED.lock().as_mut().and_then(|connected| connected.remove(account_id)) {
-            sign_out(&root);
+            tauri::async_runtime::spawn_blocking(move || sign_out(&root));
         }
     }
 }
@@ -401,12 +406,29 @@ pub async fn browse(state: &AppState, account_id: &str, path: &str) -> Result<Ve
 }
 
 /// Scan a media folder of the share like a local one, keeping paths inside the share.
-pub async fn scan(state: &AppState, source: &MediaSource) -> Result<(Vec<MediaFile>, ScanResult)> {
+pub async fn scan<F>(
+    state: &AppState,
+    source: &MediaSource,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    on_progress: F,
+) -> Result<(Vec<MediaFile>, ScanResult)>
+where
+    F: FnMut(usize, usize) + Send + 'static,
+{
     let root = ensure_mounted(state, &source.account_id).await?;
     let local = to_local(&root, &source.remote_root)?;
     let (account_id, kind) = (source.account_id.clone(), source.kind.clone());
     let (mut files, mut result) = tokio::task::spawn_blocking(move || {
-        local_storage::scan_root(&account_id, &crate::paths::portable(&local), &kind, 20_000)
+        local_storage::scan_root_with_cancel(
+            &account_id,
+            &crate::paths::portable(&local),
+            &kind,
+            20_000,
+            &cancel,
+            Some(deadline),
+            on_progress,
+        )
     })
     .await
     .map_err(|error| NimbusError::Internal(format!("扫描任务失败：{error}")))??;

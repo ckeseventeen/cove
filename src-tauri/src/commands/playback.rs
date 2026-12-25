@@ -201,6 +201,8 @@ pub(crate) async fn player_control(
             .unwrap_or_else(|| window.clone());
         match action.as_str() {
             "drag_window" => {
+                #[cfg(windows)]
+                player::begin_window_drag();
                 let _ = main.start_dragging();
             }
             "minimize_window" => {
@@ -233,12 +235,13 @@ pub(crate) async fn player_control(
     if matches!(action.as_str(), "play_pause" | "pause") {
         let snapshot = state.player.cached_status();
         if let Some(file) = snapshot.file_id.filter(|_| snapshot.duration > 0.0) {
-            state.store.save_playback_progress(
-                &file,
-                snapshot.position,
-                snapshot.duration,
-                snapshot.speed,
-            )?;
+            let store = Arc::clone(&state.store);
+            let (position, duration, speed) = (snapshot.position, snapshot.duration, snapshot.speed);
+            tokio::task::spawn_blocking(move || {
+                store.save_playback_progress(&file, position, duration, speed)
+            })
+            .await
+            .map_err(|error| NimbusError::Internal(error.to_string()))??;
         }
     }
     state.player.control(action, value).await?;

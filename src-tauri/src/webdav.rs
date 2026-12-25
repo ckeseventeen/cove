@@ -1,4 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use percent_encoding::percent_decode_str;
 use quick_xml::{events::Event, Reader};
@@ -260,7 +264,7 @@ pub async fn validate_connection(endpoint: &str, username: &str, password: &str)
 
 /// Scan the folder at `root`, a path below the account's address as Files shows it.
 #[allow(clippy::too_many_arguments)]
-pub async fn scan(
+pub async fn scan_with_cancel<F: FnMut(usize, usize)>(
     account_id: &str,
     endpoint: &str,
     root: &str,
@@ -269,63 +273,110 @@ pub async fn scan(
     max_depth: usize,
     max_entries: usize,
     kind: &str,
+    cancel: &AtomicBool,
+    mut on_progress: F,
 ) -> Result<(Vec<MediaFile>, ScanResult)> {
+    const CONCURRENCY: usize = 4;
     let base = validated_url(endpoint)?;
     let http = client();
-    let mut queue = VecDeque::from([(folder_url(&base, root)?, 0_usize)]);
+    let root_url = folder_url(&base, root)?;
+    let root_key = relative_path(&base, &root_url).unwrap_or_else(|| "/".into());
+    let mut queue = VecDeque::from([(root_url, 0_usize)]);
     let mut visited = HashSet::new();
     let mut files = Vec::new();
     let mut discovered_files = 0_usize;
     let mut truncated = false;
+    let mut skipped_directories = Vec::new();
+    let mut last_progress = Instant::now();
 
-    while let Some((directory, depth)) = queue.pop_front() {
-        // Decoded paths, so a folder the server spells with other escapes is still one folder.
-        let Some(directory_key) = relative_path(&base, &directory) else {
-            continue;
-        };
-        if !visited.insert(directory_key.clone()) {
-            continue;
+    let cancelled = || NimbusError::Validation(crate::auto_scan::SCAN_CANCELLED.into());
+
+    while !queue.is_empty() && !truncated {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
         }
-        let xml = propfind(http, directory.clone(), "1", username, password).await?;
-        for entry in parse_entries(&xml, &directory)? {
-            let Some(path) = relative_path(&base, &entry.url) else {
+        let mut tasks = tokio::task::JoinSet::new();
+        while tasks.len() < CONCURRENCY {
+            let Some((directory, depth)) = queue.pop_front() else {
+                break;
+            };
+            // Decoded paths, so a folder the server spells with other escapes is still one folder.
+            let Some(directory_key) = relative_path(&base, &directory) else {
                 continue;
             };
-            if path == directory_key {
+            if !visited.insert(directory_key.clone()) {
                 continue;
             }
-            if visited.len() + discovered_files >= max_entries {
-                truncated = true;
+            let user = username.to_owned();
+            let pass = password.to_owned();
+            tasks.spawn(async move {
+                let xml = propfind(http, directory.clone(), "1", &user, &pass).await;
+                (directory, directory_key, depth, xml)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if cancel.load(Ordering::Relaxed) {
+                tasks.abort_all();
+                return Err(cancelled());
+            }
+            let (directory, directory_key, depth, result) =
+                joined.map_err(|error| NimbusError::Internal(format!("WebDAV 扫描任务失败：{error}")))?;
+            let xml = match result {
+                Ok(xml) => xml,
+                Err(error) => {
+                    if directory_key == root_key {
+                        tasks.abort_all();
+                        return Err(error);
+                    }
+                    skipped_directories.push(directory_key);
+                    continue;
+                }
+            };
+            for entry in parse_entries(&xml, &directory)? {
+                let Some(path) = relative_path(&base, &entry.url) else {
+                    continue;
+                };
+                if path == directory_key {
+                    continue;
+                }
+                if visited.len() + discovered_files >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                if entry.is_directory {
+                    if depth < max_depth {
+                        queue.push_back((entry.url, depth + 1));
+                    } else {
+                        truncated = true;
+                    }
+                } else {
+                    discovered_files += 1;
+                    let file_name = path.rsplit('/').next().unwrap_or(&entry.display_name);
+                    if crate::media_types::matches_kind(file_name, kind) {
+                        files.push(MediaFile {
+                            id: Uuid::new_v4().to_string(),
+                            account_id: account_id.to_string(),
+                            remote_path: entry.url.to_string(),
+                            cloud_path: Some(path),
+                            display_name: entry.display_name,
+                            size: entry.size,
+                            etag: entry.etag,
+                            mime_type: entry.content_type,
+                            source_id: None,
+                            source_ids: Vec::new(),
+                            media_kind: None,
+                        });
+                    }
+                }
+            }
+            if last_progress.elapsed() >= Duration::from_millis(250) {
+                on_progress(visited.len(), discovered_files);
+                last_progress = Instant::now();
+            }
+            if truncated {
+                tasks.abort_all();
                 break;
             }
-            if entry.is_directory {
-                if depth < max_depth {
-                    queue.push_back((entry.url, depth + 1));
-                } else {
-                    truncated = true;
-                }
-            } else {
-                discovered_files += 1;
-                let file_name = path.rsplit('/').next().unwrap_or(&entry.display_name);
-                if crate::media_types::matches_kind(file_name, kind) {
-                    files.push(MediaFile {
-                        id: Uuid::new_v4().to_string(),
-                        account_id: account_id.to_string(),
-                        remote_path: entry.url.to_string(),
-                        cloud_path: Some(path),
-                        display_name: entry.display_name,
-                        size: entry.size,
-                        etag: entry.etag,
-                        mime_type: entry.content_type,
-                        source_id: None,
-                        source_ids: Vec::new(),
-                        media_kind: None,
-                    });
-                }
-            }
-        }
-        if truncated {
-            break;
         }
     }
 
@@ -334,7 +385,7 @@ pub async fn scan(
         discovered_files,
         media_files: files.len(),
         truncated,
-        skipped_directories: Vec::new(),
+        skipped_directories,
     };
     Ok((files, result))
 }
@@ -691,9 +742,20 @@ mod path_tests {
         let season = browse(&endpoint, &movies[0].path, "u", "p").await.unwrap();
         assert_eq!(season.len(), 2);
 
-        let (files, result) = scan("acc", &endpoint, "/电影", "u", "p", 8, 100, "movie")
-            .await
-            .unwrap();
+        let (files, result) = scan_with_cancel(
+            "acc",
+            &endpoint,
+            "/电影",
+            "u",
+            "p",
+            8,
+            100,
+            "movie",
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(result.media_files, 3);
         let scanned: std::collections::HashMap<_, _> = files
             .iter()

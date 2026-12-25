@@ -4,9 +4,11 @@ import { buildCourses } from "../lib/courses";
 import { buildMovieWorks, lookupKeyOf, type MediaWork, type SongInfo } from "../lib/media";
 import { appendUnique, untitledName } from "../lib/playlists";
 import {
+  cancelMediaSourceScan,
   createPlaylist as createPlaylistCommand,
   deletePlaylist as deletePlaylistCommand,
   getStatus,
+  isScanCancelled,
   listAccounts,
   listCachedMovies,
   listMediaFiles,
@@ -64,6 +66,8 @@ export function useLibrary(notify: Notify) {
   const [loaded, setLoaded] = useState(false);
   const [scanningIds, setScanningIds] = useState<ReadonlySet<string>>(new Set());
   const scanning = useRef(new Set<string>());
+  const [scanProgress, setScanProgress] = useState<ReadonlyMap<string, { visitedDirectories: number; discoveredFiles: number }>>(new Map());
+  const scanProgressRef = useRef(new Map<string, { visitedDirectories: number; discoveredFiles: number }>());
 
   const initialWorksRef = useRef<{ files: MediaFile[]; works: MediaWork[] } | null>(null);
   const works = useMemo(() => {
@@ -304,9 +308,27 @@ export function useLibrary(notify: Notify) {
   useEffect(
     () =>
       onSourceScan((event) => {
-        if (event.phase === "started") scanning.current.add(event.sourceId);
-        else scanning.current.delete(event.sourceId);
+        if (event.phase === "started") {
+          scanning.current.add(event.sourceId);
+          scanProgressRef.current.delete(event.sourceId);
+          setScanningIds(new Set(scanning.current));
+          setScanProgress(new Map(scanProgressRef.current));
+          return;
+        }
+        if (event.phase === "progress") {
+          scanning.current.add(event.sourceId);
+          scanProgressRef.current.set(event.sourceId, {
+            visitedDirectories: event.visitedDirectories ?? 0,
+            discoveredFiles: event.discoveredFiles ?? 0,
+          });
+          setScanningIds(new Set(scanning.current));
+          setScanProgress(new Map(scanProgressRef.current));
+          return;
+        }
+        scanning.current.delete(event.sourceId);
+        scanProgressRef.current.delete(event.sourceId);
         setScanningIds(new Set(scanning.current));
+        setScanProgress(new Map(scanProgressRef.current));
         // A manual scan reports and refreshes itself.
         if (!event.background || event.phase !== "finished") return;
         void refresh().catch(() => undefined);
@@ -344,21 +366,33 @@ export function useLibrary(notify: Notify) {
     async (source: MediaSource) => {
       if (scanning.current.has(source.id)) return;
       scanning.current.add(source.id);
+      scanProgressRef.current.delete(source.id);
       setScanningIds(new Set(scanning.current));
+      setScanProgress(new Map(scanProgressRef.current));
       try {
         const result = await scanMediaSource(source.id);
         await refresh();
         const summary = scanSummary(source.label, source.kind, result);
         notify(summary.message, summary.tone);
       } catch (cause) {
-        notify(`无法扫描“${source.label}”：${errorText(cause)}`, "error");
+        if (isScanCancelled(cause)) {
+          notify(`已取消扫描“${source.label}”，原有索引保留`, "info");
+        } else {
+          notify(`无法扫描“${source.label}”：${errorText(cause)}`, "error");
+        }
       } finally {
         scanning.current.delete(source.id);
+        scanProgressRef.current.delete(source.id);
         setScanningIds(new Set(scanning.current));
+        setScanProgress(new Map(scanProgressRef.current));
       }
     },
     [notify, refresh],
   );
+
+  const cancelScan = useCallback(async (source: MediaSource) => {
+    await cancelMediaSourceScan(source.id).catch(() => undefined);
+  }, []);
 
   const addSource = useCallback(
     (source: MediaSource) => {
@@ -530,11 +564,13 @@ export function useLibrary(notify: Notify) {
     workByFileId,
     movieMetadata,
     scanningIds,
+    scanProgress,
     refresh,
     refreshRecent,
     setMovieMetadata,
     clearMovieMetadata,
     scanSource,
+    cancelScan,
     addSource,
     removeSource,
     addAccount,

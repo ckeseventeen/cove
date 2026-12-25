@@ -80,8 +80,10 @@ pub fn open_url(url: &str) -> Result<()> {
 }
 
 #[tauri::command]
-pub(crate) fn open_external_url(url: String) -> Result<()> {
-    open_url(&url)
+pub(crate) async fn open_external_url(url: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || open_url(&url))
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))?
 }
 
 /// Open a file with its default app.

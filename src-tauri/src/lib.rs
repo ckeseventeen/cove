@@ -114,14 +114,12 @@ pub fn run() {
                     now_playing::sync(&status, |id| describe_file(&state.store, id));
                     let _ = handle.emit("nimbus-player-state", &status);
                     if last_save.elapsed() >= Duration::from_secs(30) {
-                        if let Some(id) = status.file_id.as_ref().filter(|_| status.duration > 0.0)
-                        {
-                            let _ = state.store.save_playback_progress(
-                                id,
-                                status.position,
-                                status.duration,
-                                status.speed,
-                            );
+                        if let Some(id) = status.file_id.clone().filter(|_| status.duration > 0.0) {
+                            let store = Arc::clone(&state.store);
+                            let (position, duration, speed) = (status.position, status.duration, status.speed);
+                            drop(tokio::task::spawn_blocking(move || {
+                                let _ = store.save_playback_progress(&id, position, duration, speed);
+                            }));
                         }
                         last_save = std::time::Instant::now();
                     }
@@ -170,6 +168,7 @@ pub fn run() {
             commands::library::media_source_add,
             commands::library::media_source_remove,
             commands::library::media_source_scan,
+            commands::library::media_source_scan_cancel,
             commands::playback::player_stream_url,
             commands::playback::player_open_native,
             commands::playback::player_control,
@@ -228,7 +227,18 @@ pub fn run() {
                     if let Some(controls) = window.app_handle().get_webview_window("player-controls") {
                         if controls.is_visible().unwrap_or(false) {
                             if let Some(main) = window.app_handle().get_webview_window("main") {
-                                let _ = player::attach_controls_window(&main, &controls);
+                                #[cfg(windows)]
+                                {
+                                    if resized {
+                                        let _ = player::attach_controls_window(&main, &controls);
+                                    } else {
+                                        let _ = player::move_controls_window(&main, &controls);
+                                    }
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let _ = player::attach_controls_window(&main, &controls);
+                                }
                             }
                         }
                     }
@@ -238,7 +248,11 @@ pub fn run() {
             // whatever activates the library window (full screen, Alt+Tab, the taskbar) gives the
             // keyboard to the library page under the video, so hand it on to the controls.
             #[cfg(windows)]
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) && video_ui_visible(window.app_handle()) {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Focused(true))
+                && video_ui_visible(window.app_handle())
+                && !player::suppress_focus_handoff()
+            {
                 if let Some(controls) = window.app_handle().get_webview_window("player-controls") {
                     let _ = controls.set_focus();
                 }
@@ -316,7 +330,7 @@ pub fn run() {
 /// Quit Cove (Windows: closing the library window or 文件 › 退出): stop playback, saving its
 /// progress, and end libmpv before the process exits.
 pub(crate) async fn quit(app_handle: &tauri::AppHandle) {
-    stop_playback(app_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), stop_playback(app_handle)).await;
     #[cfg(windows)]
     app_handle.state::<AppState>().player.shutdown().await;
     app_handle.exit(0);
@@ -423,7 +437,11 @@ pub(crate) async fn stop_playback(app_handle: &tauri::AppHandle) {
     let player = state.player.clone();
     player.cancel_pending_open();
     save_current_progress(&state);
-    let _ = player.control("stop".into(), None).await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1500),
+        player.control("stop".into(), None),
+    )
+    .await;
     state.proxy.revoke_all().await;
     show_library(app_handle, true).await;
 }

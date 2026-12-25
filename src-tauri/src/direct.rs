@@ -1,7 +1,8 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::Client;
@@ -399,17 +400,21 @@ async fn list_baidu_directory(
     Ok(files)
 }
 
-async fn scan_baidu(
+async fn scan_baidu<F: FnMut(usize, usize)>(
     account_id: &str,
     token: &str,
     remote_root: &str,
     media_kind: &str,
     limit: usize,
+    cancel: &AtomicBool,
+    mut on_progress: F,
 ) -> Result<(Vec<MediaFile>, ScanResult)> {
     let http = http()?;
     let mut directories = 0usize;
     let mut discovered = 0usize;
     let mut matched_files = Vec::new();
+    let mut skipped_directories = Vec::new();
+    let mut last_progress = Instant::now();
     let root = if remote_root.is_empty() {
         "/"
     } else {
@@ -417,20 +422,39 @@ async fn scan_baidu(
     };
     let mut queue = VecDeque::from([root.to_owned()]);
     let mut visited = HashSet::from([root.to_owned()]);
+    let cancelled = || NimbusError::Validation(crate::auto_scan::SCAN_CANCELLED.into());
     while !queue.is_empty() && discovered + directories < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let batch: Vec<_> = (0..8).filter_map(|_| queue.pop_front()).collect();
         let mut tasks = tokio::task::JoinSet::new();
         for directory in batch {
-            tasks.spawn(list_baidu_directory(
-                http,
-                token.to_owned(),
-                directory,
-                limit.saturating_sub(discovered + directories),
-            ));
+            let token_owned = token.to_owned();
+            let remaining = limit.saturating_sub(discovered + directories);
+            tasks.spawn(async move {
+                let res = list_baidu_directory(http, token_owned, directory.clone(), remaining).await;
+                (directory, res)
+            });
         }
         while let Some(result) = tasks.join_next().await {
-            let files = result
-                .map_err(|error| NimbusError::Internal(format!("百度扫描任务失败：{error}")))??;
+            if cancel.load(Ordering::Relaxed) {
+                tasks.abort_all();
+                return Err(cancelled());
+            }
+            let (directory, listing) =
+                result.map_err(|error| NimbusError::Internal(format!("百度扫描任务失败：{error}")))?;
+            let files = match listing {
+                Ok(files) => files,
+                Err(error) => {
+                    if directory == root {
+                        tasks.abort_all();
+                        return Err(error);
+                    }
+                    skipped_directories.push(directory);
+                    continue;
+                }
+            };
             directories += 1;
             for file in files {
                 if file.isdir != 0 {
@@ -446,6 +470,10 @@ async fn scan_baidu(
                 if discovered + directories >= limit {
                     break;
                 }
+            }
+            if last_progress.elapsed() >= Duration::from_millis(250) {
+                on_progress(directories, discovered);
+                last_progress = Instant::now();
             }
         }
     }
@@ -466,14 +494,15 @@ async fn scan_baidu(
             media_kind: None,
         })
         .collect();
+    let media_files = media.len();
     Ok((
-        media.clone(),
+        media,
         ScanResult {
             visited_directories: directories,
             discovered_files: discovered,
-            media_files: media.len(),
+            media_files,
             truncated: discovered + directories >= limit,
-            skipped_directories: Vec::new(),
+            skipped_directories,
         },
     ))
 }
@@ -1016,18 +1045,33 @@ pub async fn download_baidu_entry(
     Ok(())
 }
 
-pub async fn scan_root(
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_root_with_cancel<F: FnMut(usize, usize)>(
     provider: &str,
     account_id: &str,
     token: &str,
     remote_root: &str,
     media_kind: &str,
     limit: usize,
+    cancel: &AtomicBool,
+    on_progress: F,
 ) -> Result<(Vec<MediaFile>, ScanResult)> {
     match provider {
-        "baidu" => scan_baidu(account_id, token, remote_root, media_kind, limit).await,
+        "baidu" => {
+            scan_baidu(account_id, token, remote_root, media_kind, limit, cancel, on_progress).await
+        }
         "google_drive" | "onedrive" => {
-            scan_official(provider, account_id, token, remote_root, media_kind, limit).await
+            scan_official(
+                provider,
+                account_id,
+                token,
+                remote_root,
+                media_kind,
+                limit,
+                cancel,
+                on_progress,
+            )
+            .await
         }
         _ => Err(NimbusError::Validation(
             "这个网盘的目录媒体扫描尚未接入".into(),
@@ -1273,9 +1317,10 @@ fn official_response(provider: &str, response: reqwest::Response) -> Result<reqw
 async fn browse_official(provider: &str, account_id: &str, token: &str, path: &str) -> Result<Vec<CloudEntry>> {
     let client = http()?;
     let (id, named) = official_folder(provider, account_id, client, token, path).await?;
-    list_official(provider, account_id, client, token, &named, &id).await
+    list_official(provider, account_id, client, token, &named, &id, usize::MAX, None).await
 }
 /// The children of the folder `id`, found at the name path `path`.
+#[allow(clippy::too_many_arguments)]
 async fn list_official(
     provider: &str,
     account_id: &str,
@@ -1283,14 +1328,20 @@ async fn list_official(
     token: &str,
     path: &str,
     id: &str,
+    limit: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<CloudEntry>> {
     if !is_item_id(id) {
         return Err(NimbusError::Validation("无效的云盘目录标识".into()));
     }
+    let cancelled = || NimbusError::Validation(crate::auto_scan::SCAN_CANCELLED.into());
     let mut entries = Vec::new();
     if provider == "google_drive" {
         let mut cursor: Option<String> = None;
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(cancelled());
+            }
             let query = format!("'{}' in parents and trashed=false", id);
             let mut request = client
                 .get("https://www.googleapis.com/drive/v3/files")
@@ -1320,7 +1371,7 @@ async fn list_official(
                 modified_at: None,
             }));
             cursor = page.next_page_token;
-            if cursor.is_none() {
+            if cursor.is_none() || entries.len() >= limit {
                 break;
             }
         }
@@ -1331,6 +1382,9 @@ async fn list_official(
             format!("https://graph.microsoft.com/v1.0/me/drive/items/{id}/children?$top=200")
         });
         while let Some(url) = next {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(cancelled());
+            }
             let parsed = url::Url::parse(&url)?;
             if parsed.scheme() != "https" || parsed.host_str() != Some("graph.microsoft.com") {
                 return Err(NimbusError::Validation("OneDrive 返回无效分页地址".into()));
@@ -1347,6 +1401,9 @@ async fn list_official(
                 size: file.size,
                 modified_at: None,
             }));
+            if entries.len() >= limit {
+                break;
+            }
             next = page.next_link;
         }
     }
@@ -1357,17 +1414,20 @@ async fn list_official(
     Ok(entries)
 }
 /// Files are stored with the same name paths Files shows, from the drive's root.
-async fn scan_official(
+#[allow(clippy::too_many_arguments)]
+async fn scan_official<F: FnMut(usize, usize)>(
     provider: &str,
     account: &str,
     token: &str,
     root: &str,
     kind: &str,
     limit: usize,
+    cancel: &AtomicBool,
+    mut on_progress: F,
 ) -> Result<(Vec<MediaFile>, ScanResult)> {
     let client = http()?;
     let (root_id, root_path) = official_folder(provider, account, client, token, root).await?;
-    let mut queue = VecDeque::from([(root_path, root_id)]);
+    let mut queue = VecDeque::from([(root_path.clone(), root_id.clone())]);
     let mut seen = HashSet::new();
     let mut result = ScanResult {
         visited_directories: 0,
@@ -1377,12 +1437,39 @@ async fn scan_official(
         skipped_directories: Vec::new(),
     };
     let mut files = Vec::new();
+    let mut last_progress = Instant::now();
+    let cancelled = || NimbusError::Validation(crate::auto_scan::SCAN_CANCELLED.into());
     while let Some((path, id)) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         if !seen.insert(id.clone()) {
             continue;
         }
         result.visited_directories += 1;
-        for entry in list_official(provider, account, client, token, &path, &id).await? {
+        let remaining = limit.saturating_sub(result.discovered_files + result.visited_directories);
+        let entries = match list_official(
+            provider,
+            account,
+            client,
+            token,
+            &path,
+            &id,
+            remaining.max(1),
+            Some(cancel),
+        )
+        .await
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                if crate::auto_scan::is_cancelled(&error) || id == root_id {
+                    return Err(error);
+                }
+                result.skipped_directories.push(path);
+                continue;
+            }
+        };
+        for entry in entries {
             if result.discovered_files + result.visited_directories >= limit {
                 result.truncated = true;
                 break;
@@ -1419,6 +1506,10 @@ async fn scan_official(
                 source_ids: Vec::new(),
                 media_kind: None,
             });
+        }
+        if last_progress.elapsed() >= Duration::from_millis(250) {
+            on_progress(result.visited_directories, result.discovered_files);
+            last_progress = Instant::now();
         }
         if result.truncated {
             break;

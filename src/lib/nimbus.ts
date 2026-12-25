@@ -296,6 +296,15 @@ export async function scanMediaSource(sourceId: string): Promise<ScanResult> {
   appOnly("扫描需要在 Cove 桌面应用中使用");
 }
 
+export async function cancelMediaSourceScan(sourceId: string): Promise<boolean> {
+  if (isTauri()) return invoke<boolean>("media_source_scan_cancel", { sourceId });
+  return false;
+}
+
+export function isScanCancelled(cause: unknown): boolean {
+  return (cause instanceof Error ? cause.message : String(cause)) === "已取消扫描";
+}
+
 export async function removeMediaSource(sourceId: string): Promise<void> {
   if (isTauri()) return invoke<void>("media_source_remove", { sourceId });
   appOnly();
@@ -805,10 +814,12 @@ export function onPlayerFloating(callback: (floating: boolean) => void) {
 /** A media folder scan, manual or in the background, as the native side reports it. */
 export type SourceScanEvent = {
   sourceId: string;
-  phase: "started" | "finished" | "failed";
+  phase: "started" | "progress" | "finished" | "failed" | "cancelled";
   background: boolean;
   added: number;
   removed: number;
+  visitedDirectories?: number;
+  discoveredFiles?: number;
   message?: string;
 };
 

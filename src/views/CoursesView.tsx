@@ -7,7 +7,7 @@ import { plural } from "../lib/format";
 import { showContextMenu } from "../lib/native";
 import { setPlayerPlaylist, type MediaFile } from "../lib/nimbus";
 import { usePlayer } from "../player/PlayerProvider";
-import { EmptyState, Segmented } from "../ui/controls";
+import { EmptyState, Segmented, useIncrementalCount } from "../ui/controls";
 import type { Notify } from "../ui/Toasts";
 import { useOpenDocument } from "./DocumentsView";
 
@@ -48,6 +48,15 @@ export function CoursesView({ library, sourceId, course: courseId, onNavigate, n
     () => library.courses.filter((course) => course.lessons.length > 0 && (!sourceId || course.sourceId === sourceId)),
     [library.courses, sourceId],
   );
+  // Courses being studied first, most recent first; then the rest A–Z.
+  const ordered = useMemo(
+    () =>
+      courses
+        .map((item) => ({ course: item, progress: courseProgress(item, library.savedById) }))
+        .sort((left, right) => right.progress.lastStudied - left.progress.lastStudied),
+    [courses, library.savedById],
+  );
+  const { count, sentinel } = useIncrementalCount(ordered.length, 48, sourceId ?? "all");
   const course = courseId ? library.courses.find((item) => item.id === courseId) : undefined;
   if (courseId) {
     return course ? (
@@ -59,10 +68,6 @@ export function CoursesView({ library, sourceId, course: courseId, onNavigate, n
     );
   }
   const source = library.sources.find((item) => item.id === sourceId);
-  // Courses being studied first, most recent first; then the rest A–Z.
-  const ordered = courses
-    .map((item) => ({ course: item, progress: courseProgress(item, library.savedById) }))
-    .sort((left, right) => right.progress.lastStudied - left.progress.lastStudied);
   return (
     <div className="page">
       <header className="page-header">
@@ -82,27 +87,30 @@ export function CoursesView({ library, sourceId, course: courseId, onNavigate, n
         </div>
       </header>
       {ordered.length ? (
-        <div className="course-grid">
-          {ordered.map(({ course: item, progress }) => (
-            <button
-              key={item.id}
-              className="course-card"
-              onClick={() => onNavigate({ name: "courses", sourceId, course: item.id })}
-              title={item.tags.length ? `${item.title}（${item.tags.join(" · ")}）` : item.title}
-            >
-              <CourseCover course={item} />
-              <span className="poster-title truncate">{item.title}</span>
-              <span className={`poster-subtitle truncate ${progress.next && !progress.done ? "in-progress" : ""}`}>
-                {courseStatus(item, progress) ?? plural(item.lessons.length, "节课")}
-              </span>
-              {item.lessons.length > 0 && (progress.finished.size > 0 || progress.partial.size > 0) && (
-                <span className="course-bar" aria-hidden="true">
-                  <span style={{ width: `${Math.max(3, (progress.finished.size / item.lessons.length) * 100)}%` }} />
+        <>
+          <div className="course-grid">
+            {ordered.slice(0, count).map(({ course: item, progress }) => (
+              <button
+                key={item.id}
+                className="course-card"
+                onClick={() => onNavigate({ name: "courses", sourceId, course: item.id })}
+                title={item.tags.length ? `${item.title}（${item.tags.join(" · ")}）` : item.title}
+              >
+                <CourseCover course={item} />
+                <span className="poster-title truncate">{item.title}</span>
+                <span className={`poster-subtitle truncate ${progress.next && !progress.done ? "in-progress" : ""}`}>
+                  {courseStatus(item, progress) ?? plural(item.lessons.length, "节课")}
                 </span>
-              )}
-            </button>
-          ))}
-        </div>
+                {item.lessons.length > 0 && (progress.finished.size > 0 || progress.partial.size > 0) && (
+                  <span className="course-bar" aria-hidden="true">
+                    <span style={{ width: `${Math.max(3, (progress.finished.size / item.lessons.length) * 100)}%` }} />
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+          {count < ordered.length && <div ref={sentinel} className="sentinel" />}
+        </>
       ) : (
         <EmptyState
           icon={<GraduationCap size={44} strokeWidth={1.3} />}

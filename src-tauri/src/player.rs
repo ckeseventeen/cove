@@ -107,7 +107,7 @@ mod native {
 
 pub use native::{attach_controls_window, detach_controls_window, is_available, is_floating, set_floating, sync_menu};
 #[cfg(windows)]
-pub use native::{end_process, show_owner_active};
+pub use native::{begin_window_drag, end_process, move_controls_window, show_owner_active, suppress_focus_handoff};
 use native::{ipc_connect, runtime_dir, IpcStream};
 
 /// mpv's settings on every system; each adds where it draws, its control channel and its log.
@@ -553,7 +553,9 @@ impl PlayerController {
     #[cfg(windows)]
     pub async fn shutdown(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.ipc.lock().disconnect();
+        if let Some(mut client) = self.ipc.try_lock_for(Duration::from_millis(250)) {
+            client.disconnect();
+        }
         let Some(handle) = self.native_handle.lock().take() else {
             return;
         };
@@ -577,7 +579,9 @@ impl PlayerController {
     /// Tear down libmpv and remove the IPC socket when the app exits so resources do not leak.
     pub fn cleanup(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.ipc.lock().disconnect();
+        if let Some(mut client) = self.ipc.try_lock_for(Duration::from_millis(250)) {
+            client.disconnect();
+        }
         let handle = self.native_handle.lock().take();
         let view = self.native_view.lock().take();
         if let Some(handle) = handle {
@@ -732,10 +736,18 @@ impl IpcClient {
     }
 
     fn query(&mut self, property: &str) -> Result<Value> {
-        self.request(json!(["get_property", property]))
+        self.query_with_timeout(property, Duration::from_secs(3))
+    }
+
+    fn query_with_timeout(&mut self, property: &str, timeout: Duration) -> Result<Value> {
+        self.request_with_timeout(json!(["get_property", property]), timeout)
     }
 
     fn request(&mut self, command: Value) -> Result<Value> {
+        self.request_with_timeout(command, Duration::from_secs(3))
+    }
+
+    fn request_with_timeout(&mut self, command: Value, timeout: Duration) -> Result<Value> {
         for attempt in 0..2 {
             let reused = self.reader.is_some();
             let id = self.alloc_id();
@@ -752,7 +764,7 @@ impl IpcClient {
                 }
                 return Err(error.into());
             }
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + timeout;
             let mut saw_any_line = false;
             loop {
                 let reader = self.reader.as_mut().expect("connected reader");
@@ -937,21 +949,32 @@ fn wait_for_socket(path: &Path) -> Result<()> {
 fn wait_for_media(path: &Path, expected: &str, generation: &AtomicU64, current: u64) -> MediaWait {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(75);
+    let mut client = IpcClient::new(path.to_path_buf());
     let mut seen_active = false;
     while Instant::now() < deadline {
         if generation.load(Ordering::SeqCst) != current {
             return MediaWait::Cancelled;
         }
-        let idle = query(path, "idle-active").ok().and_then(|v| v.as_bool());
+        let idle = client
+            .query_with_timeout("idle-active", Duration::from_secs(1))
+            .ok()
+            .and_then(|v| v.as_bool());
         if idle == Some(false) {
             seen_active = true;
         }
-        if query(path, "path")
+        if generation.load(Ordering::SeqCst) != current {
+            return MediaWait::Cancelled;
+        }
+        let current_path = client
+            .query_with_timeout("path", Duration::from_secs(1))
             .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .as_deref()
-            == Some(expected)
-            && query(path, "duration")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        if generation.load(Ordering::SeqCst) != current {
+            return MediaWait::Cancelled;
+        }
+        if current_path.as_deref() == Some(expected)
+            && client
+                .query_with_timeout("duration", Duration::from_secs(1))
                 .ok()
                 .and_then(|value| value.as_f64())
                 .unwrap_or_default()
@@ -978,6 +1001,7 @@ fn send(path: &Path, command: Value) -> Result<()> {
     IpcClient::new(path.to_path_buf()).send(command)
 }
 
+#[cfg(all(test, unix))]
 fn query(path: &Path, property: &str) -> Result<Value> {
     IpcClient::new(path.to_path_buf()).query(property)
 }

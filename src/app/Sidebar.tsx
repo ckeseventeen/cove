@@ -127,7 +127,7 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
 
   return (
     <aside className="sidebar" aria-label="边栏">
-      <div className={`sidebar-header ${showBrand ? "with-brand" : ""}`} data-tauri-drag-region onMouseDown={onWindowMouseDown}>
+      <div className={`sidebar-header ${showBrand ? "with-brand" : ""}`} onMouseDown={onWindowMouseDown}>
         {showBrand && (
           <div className="sidebar-brand" aria-hidden="true">
             <span className="sidebar-brand-mark">
@@ -309,6 +309,10 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
             </h2>
             {library.sources.map((source) => {
               const scanning = library.scanningIds.has(source.id);
+              const progress = library.scanProgress.get(source.id);
+              const progressLabel = progress?.discoveredFiles
+                ? `正在扫描（已发现 ${progress.discoveredFiles} 项）`
+                : "正在扫描";
               const open = () =>
                 onNavigate(routeForSource(source));
               return (
@@ -316,13 +320,15 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
                   key={source.id}
                   className="sidebar-item"
                   aria-current={current(`source:${source.id}`)}
-                  title={`${source.label}\n${source.remoteRoot}`}
+                  title={scanning ? `${source.label}\n${source.remoteRoot}\n${progressLabel}` : `${source.label}\n${source.remoteRoot}`}
                   onClick={open}
                   onContextMenu={(event) =>
                     void showContextMenu(event, [
                       { label: "显示", action: open },
                       { label: "在文件中显示", action: () => onNavigate({ name: "storage", accountId: source.accountId, path: source.remoteRoot }) },
-                      { label: "重新扫描", enabled: !scanning, action: () => void library.scanSource(source) },
+                      scanning
+                        ? { label: "取消扫描", action: () => void library.cancelScan(source) }
+                        : { label: "重新扫描", action: () => void library.scanSource(source) },
                       "separator",
                       { label: `移除“${source.label}”…`, destructive: true, action: () => onRemoveSource(source) },
                     ])
@@ -335,7 +341,7 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
                   <span className="label">{source.label}</span>
                   {scanning && (
                     <span className="trailing">
-                      <LoaderCircle className="spin" size={12} aria-label="正在扫描" />
+                      <LoaderCircle className="spin" size={12} aria-label={progressLabel} />
                     </span>
                   )}
                 </button>

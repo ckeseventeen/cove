@@ -125,22 +125,27 @@ fn failed_media_returns_immediately_on_idle_active() {
     let path = test_socket_path("fail");
     let listener = UnixListener::bind(&path).unwrap();
     let thread = std::thread::spawn(move || {
-        // First loop iteration sees idle-active = false, then second sees idle-active = true.
-        for idle in [false, true] {
-            for _ in 0..2 {
-                let Ok((stream, _)) = listener.accept() else { return };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut input = String::new();
-                if reader.read_line(&mut input).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let mut stream = stream;
-                let data = if input.contains("idle-active") {
-                    json!(idle)
-                } else {
-                    Value::Null
-                };
-                let _ = writeln!(stream, "{}", json!({"request_id":1,"error":"success","data":data}));
+        let Ok((stream, _)) = listener.accept() else { return };
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut stream = stream;
+        let mut idle_calls = 0usize;
+        // First poll sees idle-active = false, then second sees idle-active = true.
+        loop {
+            let mut input = String::new();
+            if reader.read_line(&mut input).unwrap_or(0) == 0 {
+                break;
+            }
+            let request: Value = serde_json::from_str(&input).unwrap();
+            let request_id = request.get("request_id").and_then(Value::as_u64).unwrap_or(1);
+            let data = if input.contains("idle-active") {
+                idle_calls += 1;
+                json!(idle_calls >= 2)
+            } else {
+                Value::Null
+            };
+            let _ = writeln!(stream, "{}", json!({"request_id":request_id,"error":"success","data":data}));
+            if idle_calls >= 2 && !input.contains("idle-active") {
+                break;
             }
         }
     });

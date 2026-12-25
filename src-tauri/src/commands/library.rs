@@ -311,59 +311,146 @@ pub(crate) async fn media_source_scan(
     crate::auto_scan::scan(&app, &source_id, false).await
 }
 
+#[tauri::command]
+pub(crate) async fn media_source_scan_cancel(source_id: String) -> bool {
+    crate::auto_scan::cancel(&source_id)
+}
+
 /// Read a source's folder again and reconcile the library with it.
-pub(crate) async fn scan_source(state: &AppState, source_id: &str) -> Result<ScanResult> {
-    let source = state.store.get_media_source(source_id)?;
-    if source.remote_root == "/" {
-        return Err(NimbusError::Validation(
-            "为避免遍历整个网盘，根目录不能扫描。请移除这个来源，再选择具体的影视或音乐文件夹。"
-                .into(),
-        ));
-    }
-    let stored = state.store.get_account(&source.account_id)?;
+pub(crate) async fn scan_source(
+    state: &AppState,
+    source_id: &str,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    on_progress: Arc<dyn Fn(usize, usize) + Send + Sync>,
+) -> Result<ScanResult> {
+    let store_lookup = Arc::clone(&state.store);
+    let source_id_owned = source_id.to_owned();
+    let (source, stored) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let source = store_lookup.get_media_source(&source_id_owned)?;
+        if source.remote_root == "/" {
+            return Err(NimbusError::Validation(
+                "为避免遍历整个网盘，根目录不能扫描。请移除这个来源，再选择具体的影视或音乐文件夹。"
+                    .into(),
+            ));
+        }
+        let stored = store_lookup.get_account(&source.account_id)?;
+        Ok((source, stored))
+    })
+    .await
+    .map_err(|error| NimbusError::Internal(format!("读取媒体来源失败：{error}")))??;
+
+    let cancelled = || NimbusError::Validation(crate::auto_scan::SCAN_CANCELLED.into());
     let (mut files, mut result) = if stored.account.provider == "smb" {
-        crate::smb::scan(state, &source).await?
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let progress = Arc::clone(&on_progress);
+        let cancel_task = Arc::clone(&cancel);
+        match tokio::time::timeout(
+            Duration::from_secs(125),
+            crate::smb::scan(state, &source, cancel_task, deadline, move |dirs, files| {
+                progress(dirs, files);
+            }),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(NimbusError::Validation(
+                    "扫描超过 2 分钟，已停止，原有索引保留。请选择更具体的子文件夹后重试。".into(),
+                ));
+            }
+        }
     } else if stored.account.provider == "local" {
         let account_id = stored.account.id.clone();
         let root = source.remote_root.clone();
         let kind = source.kind.clone();
-        tokio::task::spawn_blocking(move || {
-            local_storage::scan_root(&account_id, &root, &kind, 20_000)
-        })
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let cancel_task = Arc::clone(&cancel);
+        let progress = Arc::clone(&on_progress);
+        match tokio::time::timeout(
+            Duration::from_secs(125),
+            tokio::task::spawn_blocking(move || {
+                local_storage::scan_root_with_cancel(
+                    &account_id,
+                    &root,
+                    &kind,
+                    20_000,
+                    &cancel_task,
+                    Some(deadline),
+                    |dirs, files| progress(dirs, files),
+                )
+            }),
+        )
         .await
-        .map_err(|error| NimbusError::Internal(format!("本地扫描任务失败：{error}")))??
+        {
+            Ok(joined) => joined
+                .map_err(|error| NimbusError::Internal(format!("本地扫描任务失败：{error}")))??,
+            Err(_) => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(NimbusError::Validation(
+                    "扫描超过 2 分钟，已停止，原有索引保留。请选择更具体的子文件夹后重试。".into(),
+                ));
+            }
+        }
     } else {
         let (_, token) = account_token(&source.account_id, state).await?;
         if stored.account.provider == "webdav" {
-            webdav::scan(
-                &stored.account.id,
-                &stored.account.endpoint,
-                &source.remote_root,
-                stored.account.username.as_deref().unwrap_or_default(),
-                token.as_str(),
-                64,
-                20_000,
-                &source.kind,
+            let progress = Arc::clone(&on_progress);
+            match tokio::time::timeout(
+                Duration::from_secs(120),
+                webdav::scan_with_cancel(
+                    &stored.account.id,
+                    &stored.account.endpoint,
+                    &source.remote_root,
+                    stored.account.username.as_deref().unwrap_or_default(),
+                    token.as_str(),
+                    64,
+                    20_000,
+                    &source.kind,
+                    &cancel,
+                    |dirs, files| progress(dirs, files),
+                ),
             )
-            .await?
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(NimbusError::Validation(
+                        "扫描超过 2 分钟，已停止，原有索引保留".into(),
+                    ));
+                }
+            }
         } else {
-            tokio::time::timeout(
+            let progress = Arc::clone(&on_progress);
+            match tokio::time::timeout(
                 Duration::from_secs(180),
-                direct::scan_root(
+                direct::scan_root_with_cancel(
                     &stored.account.provider,
                     &stored.account.id,
                     token.as_str(),
                     &source.remote_root,
                     &source.kind,
                     5_000,
+                    &cancel,
+                    |dirs, files| progress(dirs, files),
                 ),
             )
             .await
-            .map_err(|_| {
-                NimbusError::Validation("扫描超过 3 分钟，已停止，原有索引保留".into())
-            })??
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(NimbusError::Validation(
+                        "扫描超过 3 分钟，已停止，原有索引保留".into(),
+                    ));
+                }
+            }
         }
     };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(cancelled());
+    }
     let store = Arc::clone(&state.store);
     let source_for_save = source.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<ScanResult> {

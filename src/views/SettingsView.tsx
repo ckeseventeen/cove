@@ -244,6 +244,10 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
           {library.sources.map((source) => {
             const scanning = library.scanningIds.has(source.id);
             const provider = library.accounts.find((account) => account.id === source.accountId)?.provider ?? "";
+            const progress = library.scanProgress.get(source.id);
+            const progressLabel = progress?.discoveredFiles
+              ? `正在扫描（已发现 ${progress.discoveredFiles} 项）`
+              : "正在扫描";
             return (
               <div className="group-row" key={source.id}>
                 <span className={`glyph ${SOURCE_KINDS[source.kind].glyph}`}>
@@ -260,15 +264,22 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
                 </span>
                 <span className="row-value">
                   {scanning ? <LoaderCircle className="spin" size={12} /> : null}
-                  {scanning ? "正在扫描" : `扫描于 ${formatRelative(source.lastScanAt)}`}
+                  {scanning ? progressLabel : `扫描于 ${formatRelative(source.lastScanAt)}`}
                 </span>
+                {scanning && (
+                  <button className="btn" onClick={() => void library.cancelScan(source)}>
+                    取消
+                  </button>
+                )}
                 <button
                   className="icon-btn"
                   title="更多"
                   aria-label={`${source.label} 的更多操作`}
                   onClick={(event) =>
                     void showContextMenu(event, [
-                      { label: "重新扫描", enabled: !scanning, action: () => void library.scanSource(source) },
+                      scanning
+                        ? { label: "取消扫描", action: () => void library.cancelScan(source) }
+                        : { label: "重新扫描", action: () => void library.scanSource(source) },
                       { label: "在文件中显示", action: () => onNavigate({ name: "storage", accountId: source.accountId, path: source.remoteRoot }) },
                       "separator",
                       { label: "移除…", destructive: true, action: () => onRemoveSource(source) },

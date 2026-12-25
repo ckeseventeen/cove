@@ -1,7 +1,9 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -14,18 +16,33 @@ use crate::{
 /// Left out of browsing and scans, as the system's file manager leaves it out: a dot file, and on
 /// Windows also what is marked hidden or system ($Recycle.Bin, System Volume Information, the
 /// "Documents and Settings" junction).
-fn is_hidden(name: &str, item: &fs::DirEntry) -> bool {
+fn is_hidden_metadata(name: &str, metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
-        if item.metadata().is_ok_and(|metadata| metadata.file_attributes() & HIDDEN_OR_SYSTEM != 0) {
+        if metadata.file_attributes() & HIDDEN_OR_SYSTEM != 0 {
             return true;
         }
     }
     #[cfg(not(windows))]
-    let _ = item;
+    let _ = metadata;
     name.starts_with('.')
+}
+
+fn is_hidden(name: &str, item: &fs::DirEntry) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(metadata) = item.metadata() {
+            return is_hidden_metadata(name, &metadata);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = item;
+    false
 }
 
 
@@ -155,35 +172,86 @@ pub fn browse(path: &str) -> Result<Vec<CloudEntry>> {
     Ok(entries)
 }
 
+#[cfg(test)]
 pub fn scan_root(
     account_id: &str,
     root: &str,
     kind: &str,
     limit: usize,
 ) -> Result<(Vec<MediaFile>, ScanResult)> {
+    scan_root_with_cancel(
+        account_id,
+        root,
+        kind,
+        limit,
+        &AtomicBool::new(false),
+        None,
+        |_, _| {},
+    )
+}
+
+pub fn scan_root_with_cancel<F: FnMut(usize, usize)>(
+    account_id: &str,
+    root: &str,
+    kind: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+    mut on_progress: F,
+) -> Result<(Vec<MediaFile>, ScanResult)> {
     let root = normalized(root)?;
+    let root_canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut visited = HashSet::from([root_canonical]);
     let mut queue = VecDeque::from([root.clone()]);
     let mut directories = 0;
     let mut discovered = 0;
+    let mut inspected = 0usize;
+    let raw_limit = limit.saturating_mul(10).max(2_000);
     let mut files = Vec::new();
     let mut truncated = false;
     let mut skipped = Vec::new();
+    let mut last_progress = Instant::now();
+    let check_abort = |cancel: &AtomicBool, deadline: Option<Instant>| -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NimbusError::Validation(
+                crate::auto_scan::SCAN_CANCELLED.into(),
+            ));
+        }
+        if deadline.is_some_and(|limit_time| Instant::now() >= limit_time) {
+            return Err(NimbusError::Validation(
+                "扫描超过 2 分钟，已停止，原有索引保留。请选择更具体的子文件夹后重试。".into(),
+            ));
+        }
+        Ok(())
+    };
     'walk: while let Some(directory) = queue.pop_front() {
+        check_abort(cancel, deadline)?;
         directories += 1;
+        if last_progress.elapsed() >= Duration::from_millis(200) {
+            on_progress(directories, discovered);
+            last_progress = Instant::now();
+        }
         let entries = fs::read_dir(&directory);
         let mut readable = entries.is_ok();
         for item in entries.into_iter().flatten() {
+            check_abort(cancel, deadline)?;
             let Ok(item) = item else {
                 readable = false;
                 break;
             };
-            if discovered + directories >= limit {
+            inspected += 1;
+            if discovered + directories >= limit || inspected > raw_limit {
                 truncated = true;
                 break 'walk;
             }
             let path = item.path();
             let name = display_name(&path);
-            if is_hidden(&name, &item) {
+            if name.starts_with('.') {
+                continue;
+            }
+            // On Windows, FileType::is_symlink() matches symlinks and directory junctions without
+            // skipping normal OneDrive Files On-Demand cloud placeholders.
+            if item.file_type().is_ok_and(|file_type| file_type.is_symlink()) {
                 continue;
             }
             let metadata = match item.metadata() {
@@ -195,8 +263,14 @@ pub fn scan_root(
                     break;
                 }
             };
+            if is_hidden_metadata(&name, &metadata) {
+                continue;
+            }
             if metadata.is_dir() {
-                queue.push_back(path);
+                let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if visited.insert(canonical) {
+                    queue.push_back(path);
+                }
                 continue;
             }
             discovered += 1;
@@ -215,6 +289,10 @@ pub fn scan_root(
                     source_ids: Vec::new(),
                     media_kind: None,
                 });
+            }
+            if last_progress.elapsed() >= Duration::from_millis(200) {
+                on_progress(directories, discovered);
+                last_progress = Instant::now();
             }
         }
         // A subfolder that cannot be read (permissions, macOS privacy protection) is skipped
@@ -583,6 +661,53 @@ mod failure_tests {
             root.join("alias").to_str().unwrap()
         )
         .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_scan_immediately() {
+        let root = std::env::temp_dir().join(format!("nimbus-cancel-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.mkv"), b"fixture").unwrap();
+        let flag = AtomicBool::new(true);
+        let error = scan_root_with_cancel("local", root.to_str().unwrap(), "movie", 100, &flag, None, |_, _| {})
+            .unwrap_err();
+        assert!(crate::auto_scan::is_cancelled(&error), "unexpected error: {error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn expired_deadline_stops_scan() {
+        let root = std::env::temp_dir().join(format!("nimbus-deadline-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.mkv"), b"fixture").unwrap();
+        let flag = AtomicBool::new(false);
+        let error = scan_root_with_cancel(
+            "local",
+            root.to_str().unwrap(),
+            "movie",
+            100,
+            &flag,
+            Some(Instant::now()),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("扫描超过 2 分钟"), "unexpected error: {error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_directory_cycle_terminates_cleanly() {
+        let root = std::env::temp_dir().join(format!("nimbus-cycle-{}", Uuid::new_v4()));
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("film.mkv"), b"fixture").unwrap();
+        std::os::unix::fs::symlink(&root, sub.join("loop_back")).unwrap();
+        let (files, result) = scan_root("local", root.to_str().unwrap(), "movie", 100).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(!result.truncated);
+        assert_eq!(result.visited_directories, 2);
         fs::remove_dir_all(root).unwrap();
     }
 }

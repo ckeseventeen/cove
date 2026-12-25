@@ -50,6 +50,8 @@ const INTERACTIVE = "button, input, select, textarea, a, [role='button'], [role=
 /** Drag the window from empty toolbar space; double-click zooms, as in AppKit. */
 function windowMouseDown(event: React.MouseEvent) {
   if (event.button !== 0 || !isTauri() || (event.target as Element).closest(INTERACTIVE)) return;
+  event.preventDefault();
+  event.stopPropagation();
   const window = getCurrentWindow();
   if (event.detail === 2) void window.toggleMaximize().catch(() => undefined);
   else void window.startDragging().catch(() => undefined);
@@ -533,7 +535,7 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
         onOpenAppMenu={openAppMenu}
       />
       <div className="main">
-        <header className="toolbar" data-tauri-drag-region onMouseDown={windowMouseDown}>
+        <header className="toolbar" onMouseDown={windowMouseDown}>
           <div className="toolbar-group">
             {!sidebarShown && isWindows && (
               <>

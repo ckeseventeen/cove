@@ -215,7 +215,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 /// the page has focus, so the menu bar never sees it and the page sends it here instead
 /// (`windowsMenuShortcut` in src/lib/platform.ts). Runs as if the item had been clicked.
 #[tauri::command]
-pub fn menu_shortcut(id: String, app: AppHandle) {
+pub async fn menu_shortcut(id: String, app: AppHandle) {
     handle(&app, &id);
 }
 

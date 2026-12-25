@@ -393,6 +393,19 @@ pub fn set_floating(parent: &WebviewWindow, child: Option<&WebviewWindow>, float
     Ok(is_floating())
 }
 
+static DRAG_SUPPRESS_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Prevent the main-window focus handoff from stealing focus back while dragging `.video-winbar`.
+pub fn begin_window_drag() {
+    *DRAG_SUPPRESS_UNTIL.lock() = Some(Instant::now() + Duration::from_millis(600));
+}
+
+pub fn suppress_focus_handoff() -> bool {
+    DRAG_SUPPRESS_UNTIL
+        .lock()
+        .is_some_and(|until| Instant::now() < until)
+}
+
 /// Lay the controls window over the library window's client area, owned by it so it stays in
 /// front of it and minimizes with it.
 pub fn attach_controls_window(parent: &WebviewWindow, child: &WebviewWindow) -> Result<()> {
@@ -408,9 +421,20 @@ pub fn attach_controls_window(parent: &WebviewWindow, child: &WebviewWindow) -> 
     Ok(())
 }
 
+/// Reposition the controls window during a window move without touching owner linkage or size.
+pub fn move_controls_window(parent: &WebviewWindow, child: &WebviewWindow) -> Result<()> {
+    let error = |error: tauri::Error| NimbusError::Internal(format!("无法移动播放器控制层：{error}"));
+    child.set_position(parent.inner_position().map_err(error)?).map_err(error)?;
+    Ok(())
+}
+
 /// The controls are a window of their own, so the library window's title bar turns inactive
 /// whenever they take the keyboard. Draw it as the controls are: active while they are.
 pub fn show_owner_active(parent: &WebviewWindow, active: bool) {
+    // Frameless windows have no native Win32 title bar; synthetic WM_NCACTIVATE fights tao focus.
+    if !parent.is_decorated().unwrap_or(false) {
+        return;
+    }
     if let Ok(owner) = window_handle(parent) {
         let _ = parent.run_on_main_thread(move || unsafe {
             // Leaving the controls for the library window itself: that is active for real.

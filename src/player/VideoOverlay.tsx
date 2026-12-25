@@ -297,6 +297,7 @@ export function VideoOverlay() {
   const [allFiles, setAllFiles] = useState<MediaFile[]>([]);
   const allFilesRef = useRef<MediaFile[]>([]);
   allFilesRef.current = allFiles;
+  const filesStale = useRef(false);
   const [playlist, setPlaylist] = useState<MediaFile[]>([]);
   const [status, setStatus] = useState<PlayerStatus>(EMPTY_STATUS);
   const previousVolume = useRef(100);
@@ -482,6 +483,11 @@ export function VideoOverlay() {
   useEffect(() => {
     let disposed = false;
     const reload = () => {
+      if (!currentId.current) {
+        filesStale.current = true;
+        return;
+      }
+      filesStale.current = false;
       void listMediaFiles()
         .then((next) => {
           if (!disposed) setAllFiles(next);
@@ -501,7 +507,8 @@ export function VideoOverlay() {
 
   useEffect(() => {
     if (!current) return;
-    if (allFilesRef.current.length === 0 || !allFilesRef.current.some((file) => file.id === current.id)) {
+    if (filesStale.current || allFilesRef.current.length === 0 || !allFilesRef.current.some((file) => file.id === current.id)) {
+      filesStale.current = false;
       void listMediaFiles().then(setAllFiles).catch(() => undefined);
     }
     void getPlayerPlaylist().then(setPlaylist).catch(() => undefined);

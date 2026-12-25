@@ -36,6 +36,10 @@ html[data-native-vibrancy] .sidebar {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
+html[data-platform="windows"] .sidebar {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 .window[data-sidebar="hidden"] .sidebar {
   visibility: hidden;
   border-right-color: transparent;

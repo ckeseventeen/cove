@@ -4,12 +4,18 @@
 //! the window can show it and refresh.
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::LazyLock,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
+    time::{Duration, Instant},
 };
 
-use notify::{RecursiveMode, Watcher};
+use notify::{
+    event::{CreateKind, ModifyKind, RemoveKind},
+    EventKind, RecursiveMode, Watcher,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -18,6 +24,12 @@ use crate::{
     model::{MediaSource, ScanResult},
     AppState,
 };
+
+pub const SCAN_CANCELLED: &str = "已取消扫描";
+
+pub fn is_cancelled(error: &NimbusError) -> bool {
+    matches!(error, NimbusError::Validation(message) if message == SCAN_CANCELLED)
+}
 
 const CLOUD_INTERVAL: i64 = 6 * 60 * 60;
 const LOCAL_INTERVAL: i64 = 30 * 60;
@@ -28,8 +40,10 @@ const TICK: Duration = Duration::from_secs(10 * 60);
 /// File changes settle (a copy in progress, a batch of renames) before a local folder is rescanned.
 const SETTLE: Duration = Duration::from_secs(5);
 const MAX_SETTLE: Duration = Duration::from_secs(30);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 
-static SCANNING: LazyLock<parking_lot::Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+static SCANNING: LazyLock<parking_lot::Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(Default::default);
 static FAILED_AT: LazyLock<parking_lot::Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
 static WATCHER: LazyLock<parking_lot::Mutex<Option<notify::RecommendedWatcher>>> = LazyLock::new(Default::default);
 static WATCHED: LazyLock<parking_lot::Mutex<Vec<(PathBuf, String)>>> = LazyLock::new(Default::default);
@@ -37,18 +51,40 @@ static CHANGED: LazyLock<parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedS
     LazyLock::new(Default::default);
 static WATCH_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
-/// Held while a source scans, so a background scan never runs over a manual one.
-struct ScanGuard(String);
+/// Held while a source scans, so a background scan never runs over a manual one and callers can cancel it.
+struct ScanGuard {
+    source_id: String,
+    cancel: Arc<AtomicBool>,
+}
 
 impl ScanGuard {
     fn acquire(source_id: &str) -> Option<Self> {
-        SCANNING.lock().insert(source_id.to_owned()).then(|| Self(source_id.to_owned()))
+        let mut scanning = SCANNING.lock();
+        if scanning.contains_key(source_id) {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        scanning.insert(source_id.to_owned(), Arc::clone(&cancel));
+        Some(Self {
+            source_id: source_id.to_owned(),
+            cancel,
+        })
     }
 }
 
 impl Drop for ScanGuard {
     fn drop(&mut self) {
-        SCANNING.lock().remove(&self.0);
+        SCANNING.lock().remove(&self.source_id);
+    }
+}
+
+/// Request cancellation of an active scan for `source_id`. Returns `true` if one was running.
+pub(crate) fn cancel(source_id: &str) -> bool {
+    if let Some(flag) = SCANNING.lock().get(source_id) {
+        flag.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
     }
 }
 
@@ -56,11 +92,13 @@ impl Drop for ScanGuard {
 #[serde(rename_all = "camelCase")]
 struct ScanEvent<'a> {
     source_id: &'a str,
-    /// "started", "finished" or "failed".
+    /// "started", "progress", "finished", "failed" or "cancelled".
     phase: &'a str,
     background: bool,
     added: usize,
     removed: usize,
+    visited_directories: usize,
+    discovered_files: usize,
     message: Option<String>,
 }
 
@@ -86,32 +124,91 @@ pub fn is_due(source: &MediaSource, provider: &str, now: i64, failed_at: Option<
 
 /// Scan one source and report it. A second scan of the same source while one runs is refused.
 pub(crate) async fn scan(app: &AppHandle, source_id: &str, background: bool) -> Result<ScanResult> {
-    let Some(_guard) = ScanGuard::acquire(source_id) else {
+    let Some(guard) = ScanGuard::acquire(source_id) else {
         return Err(NimbusError::Validation("这个文件夹正在更新，请稍候".into()));
     };
     let state = app.state::<AppState>();
-    let emit = |phase: &str, added: usize, removed: usize, message: Option<String>| {
+    let emit = |phase: &str,
+                added: usize,
+                removed: usize,
+                visited_directories: usize,
+                discovered_files: usize,
+                message: Option<String>| {
         let _ = app.emit(
             "source-scan",
-            ScanEvent { source_id, phase, background, added, removed, message },
+            ScanEvent {
+                source_id,
+                phase,
+                background,
+                added,
+                removed,
+                visited_directories,
+                discovered_files,
+                message,
+            },
         );
     };
-    emit("started", 0, 0, None);
-    let before = state.store.source_file_paths(source_id).unwrap_or_default();
-    match crate::commands::library::scan_source(&state, source_id).await {
+    emit("started", 0, 0, 0, 0, None);
+    let store_before = Arc::clone(&state.store);
+    let source_before = source_id.to_owned();
+    let before = tokio::task::spawn_blocking(move || store_before.source_file_paths(&source_before).unwrap_or_default())
+        .await
+        .unwrap_or_default();
+
+    let last_emit = Arc::new(parking_lot::Mutex::new(Instant::now()));
+    let progress_app = app.clone();
+    let progress_source_id = source_id.to_owned();
+    let on_progress: Arc<dyn Fn(usize, usize) + Send + Sync> = Arc::new(move |visited_directories, discovered_files| {
+        let mut last = last_emit.lock();
+        if last.elapsed() < PROGRESS_INTERVAL {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+        let _ = progress_app.emit(
+            "source-scan",
+            ScanEvent {
+                source_id: &progress_source_id,
+                phase: "progress",
+                background,
+                added: 0,
+                removed: 0,
+                visited_directories,
+                discovered_files,
+                message: None,
+            },
+        );
+    });
+
+    match crate::commands::library::scan_source(&state, source_id, Arc::clone(&guard.cancel), on_progress).await {
         Ok(result) => {
             FAILED_AT.lock().remove(source_id);
-            let after = state.store.source_file_paths(source_id).unwrap_or_default();
+            let store_after = Arc::clone(&state.store);
+            let source_after = source_id.to_owned();
+            let after = tokio::task::spawn_blocking(move || store_after.source_file_paths(&source_after).unwrap_or_default())
+                .await
+                .unwrap_or_default();
             let added = after.difference(&before).count();
             let removed = before.difference(&after).count();
-            emit("finished", added, removed, None);
+            emit(
+                "finished",
+                added,
+                removed,
+                result.visited_directories,
+                result.discovered_files,
+                None,
+            );
             Ok(result)
         }
         Err(error) => {
+            if is_cancelled(&error) || guard.cancel.load(Ordering::Relaxed) {
+                emit("cancelled", 0, 0, 0, 0, Some(SCAN_CANCELLED.into()));
+                return Err(NimbusError::Validation(SCAN_CANCELLED.into()));
+            }
             if background {
                 FAILED_AT.lock().insert(source_id.to_owned(), now());
             }
-            emit("failed", 0, 0, Some(error.to_string()));
+            emit("failed", 0, 0, 0, 0, Some(error.to_string()));
             Err(error)
         }
     }
@@ -120,17 +217,28 @@ pub(crate) async fn scan(app: &AppHandle, source_id: &str, background: bool) -> 
 /// Rescan every source that is due, one at a time.
 async fn scan_due(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let Ok(sources) = state.store.list_media_sources() else {
+    let store = Arc::clone(&state.store);
+    let Ok(due_sources) = tokio::task::spawn_blocking(move || -> Result<Vec<(MediaSource, String)>> {
+        let sources = store.list_media_sources()?;
+        let mut out = Vec::new();
+        for source in sources {
+            if let Ok(account) = store.get_account(&source.account_id) {
+                out.push((source, account.account.provider));
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .unwrap_or_else(|_| Ok(Vec::new())) else {
         return;
     };
-    for source in sources {
-        let Ok(account) = state.store.get_account(&source.account_id) else {
-            continue;
-        };
+    for (source, provider) in due_sources {
         let failed_at = FAILED_AT.lock().get(&source.id).copied();
-        if is_due(&source, &account.account.provider, now(), failed_at) {
+        if is_due(&source, &provider, now(), failed_at) {
             if let Err(error) = scan(app, &source.id, true).await {
-                eprintln!("Cove: background scan of {} failed: {error}", source.label);
+                if !is_cancelled(&error) {
+                    eprintln!("Cove: background scan of {} failed: {error}", source.label);
+                }
             }
         }
     }
@@ -154,7 +262,7 @@ pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         while let Some(first) = receiver.recv().await {
             let mut pending = HashSet::from([first]);
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             loop {
                 let remaining = MAX_SETTLE.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
@@ -185,7 +293,8 @@ pub fn start(app: AppHandle) {
 }
 
 /// Whether a changed path can affect the library: media, subtitles, documents, or a folder.
-fn relevant(path: &std::path::Path) -> bool {
+#[cfg(test)]
+fn relevant(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     if name.starts_with('.') {
         return false;
@@ -196,6 +305,43 @@ fn relevant(path: &std::path::Path) -> bool {
             crate::media_types::is_media(name) || crate::media_types::is_document(name)
         }
     }
+}
+
+/// Filter out metadata/access noise and generic folder modifications (which loop on Windows).
+fn event_path_relevant(kind: &EventKind, path: &Path) -> bool {
+    if matches!(
+        kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_)) | EventKind::Other
+    ) {
+        return false;
+    }
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if name.starts_with('.') {
+        return false;
+    }
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some(_) => {
+            (crate::media_types::is_media(name) || crate::media_types::is_document(name))
+                && matches!(
+                    kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any)
+                        | EventKind::Any
+                )
+        }
+        None => matches!(
+            kind,
+            EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::File)
+                | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::File)
+                | EventKind::Modify(ModifyKind::Name(_))
+        ),
+    }
+}
+
+#[cfg(test)]
+fn event_relevant(event: &notify::Event) -> bool {
+    event.paths.iter().any(|path| event_path_relevant(&event.kind, path))
 }
 
 /// Ask the background watcher task to reconcile local FSEvents watchers without blocking the caller.
@@ -229,13 +375,14 @@ fn rebuild_local_watchers(app: &AppHandle) {
         let Ok(event) = event else {
             return;
         };
-        if matches!(event.kind, notify::EventKind::Access(_)) {
-            return;
-        }
         let Some(sender) = CHANGED.lock().clone() else {
             return;
         };
-        for path in event.paths.iter().filter(|path| relevant(path)) {
+        for path in event
+            .paths
+            .iter()
+            .filter(|path| event_path_relevant(&event.kind, path))
+        {
             for (root, source_id) in &roots {
                 if path.starts_with(root) {
                     let _ = sender.send(source_id.clone());
@@ -311,5 +458,40 @@ mod tests {
         assert!(ScanGuard::acquire("other").is_some());
         drop(first);
         assert!(ScanGuard::acquire("busy").is_some());
+    }
+
+    #[test]
+    fn cancel_sets_active_scan_flag_and_ignores_idle_source() {
+        assert!(!cancel("idle-source"));
+        let guard = ScanGuard::acquire("active-source").expect("free");
+        assert!(!guard.cancel.load(Ordering::Relaxed));
+        assert!(cancel("active-source"));
+        assert!(guard.cancel.load(Ordering::Relaxed));
+        drop(guard);
+        assert!(!cancel("active-source"));
+    }
+
+    #[test]
+    fn event_filter_blocks_folder_metadata_and_generic_modifies() {
+        use notify::{
+            event::{AccessKind, DataChange, MetadataKind, RenameMode},
+            Event,
+        };
+        let make = |kind: EventKind, path: &str| Event {
+            kind,
+            paths: vec![PathBuf::from(path)],
+            attrs: Default::default(),
+        };
+        assert!(!event_relevant(&make(EventKind::Access(AccessKind::Any), "/Movies/a.mkv")));
+        assert!(!event_relevant(&make(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)), "/Movies/a.mkv")));
+        assert!(!event_relevant(&make(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)), "/Movies/Sub")));
+        assert!(!event_relevant(&make(EventKind::Modify(ModifyKind::Any), "/Movies/Sub")));
+        assert!(!event_relevant(&make(EventKind::Modify(ModifyKind::Data(DataChange::Any)), "/Movies/Sub")));
+        assert!(event_relevant(&make(EventKind::Create(CreateKind::Folder), "/Movies/NewFolder")));
+        assert!(event_relevant(&make(EventKind::Remove(RemoveKind::Folder), "/Movies/OldFolder")));
+        assert!(event_relevant(&make(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), "/Movies/Renamed")));
+        assert!(event_relevant(&make(EventKind::Create(CreateKind::File), "/Movies/a.mkv")));
+        assert!(event_relevant(&make(EventKind::Modify(ModifyKind::Data(DataChange::Content)), "/Movies/a.mkv")));
+        assert!(!event_relevant(&make(EventKind::Create(CreateKind::File), "/Movies/poster.jpg")));
     }
 }

@@ -19,6 +19,7 @@ export function WindowControls({ variant = "main", compact = false, onMinimize, 
     const win = getCurrentWindow();
     let live = true;
     let unlisten: (() => void) | undefined;
+    let timer: number | undefined;
     const sync = () => {
       void win
         .isMaximized()
@@ -27,9 +28,13 @@ export function WindowControls({ variant = "main", compact = false, onMinimize, 
         })
         .catch(() => undefined);
     };
+    const scheduleSync = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(sync, 100);
+    };
     sync();
     win
-      .onResized(sync)
+      .onResized(scheduleSync)
       .then((off) => {
         if (live) unlisten = off;
         else off();
@@ -37,6 +42,7 @@ export function WindowControls({ variant = "main", compact = false, onMinimize, 
       .catch(() => undefined);
     return () => {
       live = false;
+      window.clearTimeout(timer);
       unlisten?.();
     };
   }, [variant]);
