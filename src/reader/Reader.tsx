@@ -132,8 +132,10 @@ export function Reader() {
     return () => window.clearTimeout(timer);
   }, [current, document, params.key]);
 
-  const zoomTo = (next: Zoom) => setZoom(next);
-  const zoomStep = (direction: 1 | -1) => zoomTo({ fit: false, scale: stepZoom(scale, direction) });
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  const zoomTo = useCallback((next: Zoom) => setZoom(next), []);
+  const zoomStep = useCallback((direction: 1 | -1) => setZoom({ fit: false, scale: stepZoom(scaleRef.current, direction) }), []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -156,7 +158,7 @@ export function Reader() {
       window.removeEventListener("keydown", onKey);
       element?.removeEventListener("wheel", onWheel);
     };
-  });
+  }, [zoomStep, zoomTo]);
 
   const goTo = (page: number) => {
     const element = scroller.current;

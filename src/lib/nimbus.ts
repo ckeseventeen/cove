@@ -51,11 +51,23 @@ export type ServiceSettings = {
   baiduRedirectUri: string;
   defaultBaiduRedirectUri: string;
   tmdbTokenSaved: boolean;
+  googleClientId: string;
+  googleClientSecretSaved: boolean;
+  onedriveClientId: string;
 };
 
 /** Settings by their NIMBUS_* names; an empty value removes the saved one, a name left out keeps it. */
 export type ServiceSettingsChanges = Partial<
-  Record<"NIMBUS_BAIDU_APP_KEY" | "NIMBUS_BAIDU_SECRET_KEY" | "NIMBUS_BAIDU_REDIRECT_URI" | "NIMBUS_TMDB_READ_ACCESS_TOKEN", string>
+  Record<
+    | "NIMBUS_BAIDU_APP_KEY"
+    | "NIMBUS_BAIDU_SECRET_KEY"
+    | "NIMBUS_BAIDU_REDIRECT_URI"
+    | "NIMBUS_TMDB_READ_ACCESS_TOKEN"
+    | "NIMBUS_GOOGLE_CLIENT_ID"
+    | "NIMBUS_GOOGLE_CLIENT_SECRET"
+    | "NIMBUS_ONEDRIVE_CLIENT_ID",
+    string
+  >
 >;
 
 export type MediaFile = {
@@ -172,6 +184,9 @@ export async function getServiceSettings(): Promise<ServiceSettings> {
     baiduRedirectUri: "",
     defaultBaiduRedirectUri: "http://127.0.0.1:53682/oauth/baidu/callback",
     tmdbTokenSaved: false,
+    googleClientId: "",
+    googleClientSecretSaved: false,
+    onedriveClientId: "",
   };
 }
 
@@ -844,15 +859,6 @@ export async function deletePlaylist(id: string): Promise<void> {
 export async function setPlaylistItems(id: string, fileIds: string[]): Promise<void> {
   if (isTauri()) return invoke("playlist_set_items", { id, fileIds });
   previewPlaylistStore = previewPlaylistStore.map((playlist) => (playlist.id === id ? { ...playlist, fileIds: [...fileIds], updatedAt: now() } : playlist));
-}
-
-export async function loadAiKey(): Promise<string | null> {
-  return isTauri() ? invoke<string | null>("ai_key_load") : null;
-}
-
-export async function saveAiKey(value: string): Promise<void> {
-  if (isTauri()) return invoke("ai_key_save", { value });
-  appOnly(`密钥只保存在 ${SYSTEM.systemKeychain}中`);
 }
 
 /* ---------- Browser preview player: simulates libmpv for layout QA ---------- */

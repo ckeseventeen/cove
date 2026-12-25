@@ -329,8 +329,14 @@ export function displayTitleOf(work: MediaWork, metadata?: { title?: string }) {
 export function lookupKeyOf(work: MediaWork) { return `${work.isSeries ? "tv" : "movie"}:${lookupNameOf(work)}`; }
 export function uniqueEpisodes(files: MediaFile[]) { const seen = new Set<string>(); return files.filter(file => { const key = `${seasonOf(file)}:${episodeOf(file) ?? file.id}`; if (seen.has(key)) return false; seen.add(key); return true; }); }
 /** What the video controls step through: the Files folder it was played from while it is in it, else its series, else just itself. */
-export function videoQueue(current: MediaFile, movieFiles: MediaFile[], playlist: MediaFile[]): { queue: MediaFile[]; work: MediaWork | null } {
-  const work = buildMovieWorks(movieFiles).find((item) => item.files.some((file) => file.id === current.id)) ?? null;
+export function videoQueue(
+  current: MediaFile,
+  movieFiles: MediaFile[],
+  playlist: MediaFile[],
+  prebuiltWorks?: MediaWork[],
+): { queue: MediaFile[]; work: MediaWork | null } {
+  const works = prebuiltWorks ?? buildMovieWorks(movieFiles);
+  const work = works.find((item) => item.files.some((file) => file.id === current.id)) ?? null;
   if (playlist.length > 1 && playlist.some((file) => file.id === current.id)) return { queue: playlist, work };
   if (!work?.isSeries) return { queue: [current], work };
   const episodes = uniqueEpisodes(work.files).map((file) => (seasonOf(file) === seasonOf(current) && (episodeOf(file) ?? file.id) === (episodeOf(current) ?? current.id) ? current : file));

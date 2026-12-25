@@ -185,3 +185,73 @@ fn read_status_populates_subtitle_delay_and_scale() {
     let _ = fs::remove_file(path);
 }
 
+#[test]
+fn ipc_client_reuses_connection_and_increments_request_ids() {
+    let path = test_socket_path("reuse");
+    let listener = UnixListener::bind(&path).unwrap();
+    let thread = std::thread::spawn(move || {
+        // Accept only once: all three commands must arrive on this single connection.
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut out = stream;
+        let mut ids = Vec::new();
+        for reply_data in [json!(10), Value::Null, json!(30)] {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let id = req["request_id"].as_u64().unwrap();
+            ids.push(id);
+            writeln!(
+                out,
+                "{}",
+                json!({"request_id": id, "error": "success", "data": reply_data})
+            )
+            .unwrap();
+        }
+        ids
+    });
+
+    let mut client = IpcClient::new(path.clone());
+    assert_eq!(client.query("time-pos").unwrap(), json!(10));
+    client.send(json!(["set_property", "pause", false])).unwrap();
+    assert_eq!(client.query("volume").unwrap(), json!(30));
+    assert_eq!(thread.join().unwrap(), vec![1, 2, 3]);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn ipc_client_reconnects_once_when_first_connection_drops() {
+    let path = test_socket_path("reconn");
+    let listener = UnixListener::bind(&path).unwrap();
+    let thread = std::thread::spawn(move || {
+        let (first, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(first.try_clone().unwrap());
+        let mut out = first;
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let req1: Value = serde_json::from_str(&line).unwrap();
+        let id1 = req1["request_id"].as_u64().unwrap();
+        writeln!(out, "{}", json!({"request_id": id1, "error": "success", "data": 1})).unwrap();
+
+        // Read the second request then drop the connection before sending a reply.
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        drop(reader);
+        drop(out);
+
+        let (second, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(second.try_clone().unwrap());
+        let mut out = second;
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let req2: Value = serde_json::from_str(&line).unwrap();
+        let id2 = req2["request_id"].as_u64().unwrap();
+        writeln!(out, "{}", json!({"request_id": id2, "error": "success", "data": 99})).unwrap();
+    });
+
+    let mut client = IpcClient::new(path.clone());
+    assert_eq!(client.query("time-pos").unwrap(), json!(1));
+    assert_eq!(client.query("volume").unwrap(), json!(99));
+    thread.join().unwrap();
+    let _ = fs::remove_file(path);
+}

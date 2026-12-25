@@ -158,6 +158,9 @@ pub(crate) struct ServiceSettings {
     baidu_redirect_uri: String,
     default_baidu_redirect_uri: &'static str,
     tmdb_token_saved: bool,
+    google_client_id: String,
+    google_client_secret_saved: bool,
+    onedrive_client_id: String,
 }
 
 #[tauri::command]
@@ -168,6 +171,9 @@ pub(crate) async fn service_settings_get() -> Result<ServiceSettings> {
         baidu_redirect_uri: config::saved("NIMBUS_BAIDU_REDIRECT_URI").unwrap_or_default(),
         default_baidu_redirect_uri: config::DEFAULT_BAIDU_REDIRECT_URI,
         tmdb_token_saved: config::saved("NIMBUS_TMDB_READ_ACCESS_TOKEN").is_some(),
+        google_client_id: config::saved("NIMBUS_GOOGLE_CLIENT_ID").unwrap_or_default(),
+        google_client_secret_saved: config::saved("NIMBUS_GOOGLE_CLIENT_SECRET").is_some(),
+        onedrive_client_id: config::saved("NIMBUS_ONEDRIVE_CLIENT_ID").unwrap_or_default(),
     })
     .await
     .map_err(|e| NimbusError::Internal(e.to_string()))

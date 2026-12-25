@@ -258,29 +258,6 @@ pub async fn replace(
     Ok(())
 }
 
-#[tauri::command]
-pub(crate) async fn ai_key_load() -> Result<Option<String>> {
-    tokio::task::spawn_blocking(|| {
-        match secret_get("app.cove.desktop.ai", "last-used") {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    })
-    .await
-    .map_err(|error| NimbusError::Internal(error.to_string()))?
-}
-#[tauri::command]
-pub(crate) async fn ai_key_save(value: String) -> Result<()> {
-    tokio::task::spawn_blocking(move || {
-        let secret = Zeroizing::new(value);
-        secret_set("app.cove.desktop.ai", "last-used", secret.as_str())?;
-        Ok(())
-    })
-    .await
-    .map_err(|error| NimbusError::Internal(error.to_string()))?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

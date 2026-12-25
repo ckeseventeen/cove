@@ -52,3 +52,64 @@ jobs:
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --tests -- -D warnings
+
+  rust-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install libmpv
+        run: |
+          brew install mpv
+          MPV_PREFIX="$(brew --prefix)"
+          test -f "$MPV_PREFIX/include/mpv/client.h"
+          test -e "$MPV_PREFIX/lib/libmpv.dylib"
+          echo "NIMBUS_MPV_PREFIX=$MPV_PREFIX" >> "$GITHUB_ENV"
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --tests -- -D warnings
+
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --tests -- -D warnings
+

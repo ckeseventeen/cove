@@ -271,6 +271,12 @@ impl Store {
         Ok(value)
     }
 
+    /// Runs a read-only query batch on the dedicated reader connection without holding the write lock.
+    pub(crate) fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let connection = self.reader.lock();
+        work(&connection)
+    }
+
     pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
         let connection = self.reader.lock();
         let mut statement = connection.prepare(

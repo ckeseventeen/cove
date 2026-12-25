@@ -78,7 +78,7 @@ MinGW 构建的 Cove.exe 依赖 `WebView2Loader.dll`（MSVC 构建是静态链�
 winget install BrechtSanders.WinLibs.POSIX.UCRT
 ```
 
-把 WinLibs 的 `mingw64in` 放在 PATH 最前面，再把 `libmpv-2.dll` 放到 `src-tauri/vendor/` 和 `src-tauri/target/debug/`，即可 `npm run tauri dev`、`cargo test`。调试时建议设 `NIMBUS_DATA_DIR` 到临时目录，不要碰已安装 Cove 的资料库（`%APPDATA%pp.cove.desktop`）。
+把 WinLibs 的 `mingw64\bin` 放在 PATH 最前面，再把 `libmpv-2.dll` 放到 `src-tauri/vendor/` 和 `src-tauri/target/debug/`，即可 `npm run tauri dev`、`cargo test`。调试时建议设 `NIMBUS_DATA_DIR` 到临时目录，不要碰已安装 Cove 的资料库（`%APPDATA%\app.cove.desktop`）。
 
 应用清单（Common Controls 6）由 `build.rs` 用 embed-resource 链接进所有二进制，包括测试；否则测试程序一启动就因找不到 `TaskDialogIndirect` 失败（STATUS_ENTRYPOINT_NOT_FOUND）。MinGW 会再链接它自带的默认清单（ID 和语言相同，binutils 认不出它是默认清单），ld 提示 “multiple non-default manifests” 并保留 Cove 的清单；这条提示在 windows-gnu 下用 `allow(linker_messages)` 屏蔽（`main.rs`、`lib.rs`）。
 

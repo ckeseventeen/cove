@@ -63,15 +63,21 @@ fn local_values() -> &'static HashMap<String, String> {
 pub const DEFAULT_BAIDU_REDIRECT_URI: &str = "http://127.0.0.1:53682/oauth/baidu/callback";
 
 /// The settings that can be saved from 设置 › 服务, for builds without a .env.
-pub const SAVABLE: [&str; 4] = [
+pub const SAVABLE: [&str; 7] = [
     "NIMBUS_BAIDU_APP_KEY",
     "NIMBUS_BAIDU_SECRET_KEY",
     "NIMBUS_BAIDU_REDIRECT_URI",
     "NIMBUS_TMDB_READ_ACCESS_TOKEN",
+    "NIMBUS_GOOGLE_CLIENT_ID",
+    "NIMBUS_GOOGLE_CLIENT_SECRET",
+    "NIMBUS_ONEDRIVE_CLIENT_ID",
 ];
 
 /// The Keychain / Credential Manager entry that holds the saved settings, as one JSON object.
 const SAVED_ENTRY: &str = "service-settings";
+
+/// Serializes read-modify-write updates in `save()` so concurrent calls do not drop changes.
+static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// The saved settings, read from the secret store once.
 static SAVED: std::sync::RwLock<Option<HashMap<String, String>>> = std::sync::RwLock::new(None);
@@ -95,6 +101,7 @@ pub fn saved(name: &str) -> Option<String> {
 
 /// Saves settings from 设置 › 服务: a value replaces the saved one, an empty value removes it.
 pub fn save(changes: HashMap<String, String>) -> Result<()> {
+    let _guard = SAVE_LOCK.lock();
     let mut values = saved_values();
     for (name, value) in changes {
         if !SAVABLE.contains(&name.as_str()) {
