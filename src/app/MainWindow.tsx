@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronLeft, ChevronRight, PanelLeft, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, PanelLeft, Trash2 } from "lucide-react";
 import { workProgress, type MediaWork } from "../lib/media";
 import { isEditableTarget, isTauri, onMenuAction } from "../lib/native";
 import { isWindows, onlyPrimaryKey, shortcutLabel } from "../lib/platform";
 import { demoEnabled, type Account, type MediaFile, type MediaSource, type Playlist } from "../lib/nimbus";
-import { PlayerCenter, PlayerTools } from "../player/MiniPlayer";
+import { MusicDock } from "../player/MiniPlayer";
 import { NowPlaying } from "../player/NowPlaying";
 import { PlayerPanel } from "../player/PlayerPanel";
 import { PlayerProvider, usePlayer } from "../player/PlayerProvider";
@@ -440,13 +440,16 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
     }
   })();
 
+  const dockVisible = !!player.nowPlaying && !player.isVideo;
+
   return (
     <div
       className="window"
       data-sidebar={sidebarShown ? "visible" : "hidden"}
       data-now-playing={immersive ? "" : undefined}
+      data-dock={dockVisible ? "visible" : undefined}
       data-video={player.isVideo ? "" : undefined}
-      style={{ "--panel-width": player.panel && !player.fullScreen ? "320px" : "0px" } as CSSProperties}
+      style={{ "--panel-width": player.panel && !player.fullScreen ? "332px" : "0px" } as CSSProperties}
     >
       <Sidebar
         ref={searchInput}
@@ -477,16 +480,23 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
                 <PanelLeft size={17} />
               </button>
             )}
-            <button className="icon-btn" title={`返回 (${shortcutLabel("⌘[")})`} aria-label="返回" disabled={!canGoBack(history)} onClick={back}>
-              <ChevronLeft size={19} />
-            </button>
-            <button className="icon-btn" title={`前进 (${shortcutLabel("⌘]")})`} aria-label="前进" disabled={!canGoForward(history)} onClick={forward}>
-              <ChevronRight size={19} />
-            </button>
+            <div className="toolbar-nav">
+              <button className="icon-btn" title={`返回 (${shortcutLabel("⌘[")})`} aria-label="返回" disabled={!canGoBack(history)} onClick={back}>
+                <ChevronLeft size={18} />
+              </button>
+              <button className="icon-btn" title={`前进 (${shortcutLabel("⌘]")})`} aria-label="前进" disabled={!canGoForward(history)} onClick={forward}>
+                <ChevronRight size={18} />
+              </button>
+            </div>
           </div>
-          <PlayerCenter />
+          <div className="toolbar-center">{immersive && <span className="toolbar-now-label">正在播放</span>}</div>
           <div className="toolbar-group trailing">
-            <PlayerTools />
+            {immersive && (
+              <button className="btn capsule toolbar-dismiss" onClick={() => player.setFullScreen(false)}>
+                <ChevronDown size={15} />
+                返回资料库
+              </button>
+            )}
           </div>
         </header>
         <div className="main-body">
@@ -497,6 +507,7 @@ function Shell({ library, notify }: { library: Library; notify: Notify }) {
         </div>
         {/* Over the whole column, under the toolbar, so its backdrop runs up behind the toolbar. */}
         <NowPlaying />
+        <MusicDock />
       </div>
 
       {addingStorage && (

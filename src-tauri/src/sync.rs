@@ -318,15 +318,55 @@ pub(crate) fn apply_all(transaction: &Transaction, others: &[SyncFile]) -> Resul
         // The oldest account wins when the same one was added twice.
         accounts.insert(identity, id);
     }
+    let mut needed_accounts: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for remote in others {
+        for record in &remote.progress {
+            if let Some(id) = accounts.get(&record.account) {
+                needed_accounts.insert(id.as_str());
+            }
+        }
+        for record in &remote.plays {
+            if let Some(id) = accounts.get(&record.account) {
+                needed_accounts.insert(id.as_str());
+            }
+        }
+        for playlist in &remote.playlists {
+            for item in &playlist.items {
+                if let Some(id) = accounts.get(&item.account) {
+                    needed_accounts.insert(id.as_str());
+                }
+            }
+        }
+        for record in &remote.deleted {
+            if record.kind == "progress" {
+                if let Some((account, _)) = record.key.split_once('\t') {
+                    if let Some(id) = accounts.get(account) {
+                        needed_accounts.insert(id.as_str());
+                    }
+                }
+            }
+        }
+    }
     let mut files: HashMap<(String, String), String> = HashMap::new();
-    for (account, path, id) in rows(
-        transaction,
-        "SELECT f.account_id, COALESCE(f.cloud_path, f.remote_path), f.id
-         FROM media_files f JOIN accounts a ON a.id = f.account_id
-         WHERE a.sync_identity IS NOT NULL ORDER BY f.rowid DESC",
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
-    )? {
-        files.insert((account, path), id);
+    if !needed_accounts.is_empty() {
+        let account_list: Vec<&str> = needed_accounts.into_iter().collect();
+        for chunk in account_list.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT f.account_id, COALESCE(f.cloud_path, f.remote_path), f.id
+                 FROM media_files f
+                 WHERE f.account_id IN ({placeholders})
+                 ORDER BY f.rowid DESC"
+            );
+            let mut statement = transaction.prepare(&sql)?;
+            let mapped = statement.query_map(rusqlite::params_from_iter(chunk), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?;
+            for entry in mapped {
+                let (account, path, id) = entry?;
+                files.insert((account, path), id);
+            }
+        }
     }
     let file = |account: &str, path: &str| -> Option<String> {
         let account = accounts.get(account)?;
@@ -635,12 +675,18 @@ pub(crate) struct SyncStatus {
     running: bool,
 }
 
+fn setting_reader(connection: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
+    Ok(connection
+        .query_row("SELECT value FROM sync_settings WHERE key = ?1", [key], |row| row.get(0))
+        .optional()?)
+}
+
 pub(crate) fn status(state: &AppState) -> Result<SyncStatus> {
-    state.store.transaction(|transaction| {
-        let (_, device_name) = device(transaction)?;
-        let account_id = setting(transaction, "account")?;
-        let mut folder = setting(transaction, "folder")?.unwrap_or_else(|| DEFAULT_FOLDER.to_owned());
-        let local: bool = transaction.query_row(
+    state.store.with_reader(|connection| {
+        let device_name = setting_reader(connection, "device_name")?.unwrap_or_else(computer_name);
+        let account_id = setting_reader(connection, "account")?;
+        let mut folder = setting_reader(connection, "folder")?.unwrap_or_else(|| DEFAULT_FOLDER.to_owned());
+        let local: bool = connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1 AND provider = 'local')",
             [&account_id],
             |row| row.get(0),
@@ -648,7 +694,7 @@ pub(crate) fn status(state: &AppState) -> Result<SyncStatus> {
         if local {
             folder = crate::paths::native(&folder).to_string_lossy().into_owned();
         }
-        let devices = setting(transaction, "devices")?
+        let devices = setting_reader(connection, "devices")?
             .as_deref()
             .map(parse_devices)
             .unwrap_or_default();
@@ -656,8 +702,8 @@ pub(crate) fn status(state: &AppState) -> Result<SyncStatus> {
             account_id,
             folder,
             device_name,
-            last_sync_at: setting(transaction, "last_sync_at")?.and_then(|value| value.parse().ok()),
-            last_error: setting(transaction, "last_error")?,
+            last_sync_at: setting_reader(connection, "last_sync_at")?.and_then(|value| value.parse().ok()),
+            last_error: setting_reader(connection, "last_error")?,
             devices,
             running: RUNNING.try_lock().is_err(),
         })
@@ -849,9 +895,13 @@ impl Folder {
         match self.provider.as_str() {
             "local" | "smb" => {
                 let directory = self.local_directory(state).await?;
-                let temporary = directory.join(format!(".{name}.tmp"));
-                tokio::fs::write(&temporary, contents).await?;
-                tokio::fs::rename(&temporary, directory.join(name)).await?;
+                let temporary = directory.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+                let target = directory.join(name);
+                tokio::fs::write(&temporary, &contents).await?;
+                if tokio::fs::rename(&temporary, &target).await.is_err() {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    tokio::fs::write(&target, &contents).await?;
+                }
                 Ok(())
             }
             "webdav" => {

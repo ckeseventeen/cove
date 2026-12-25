@@ -34,6 +34,28 @@ fn transfer_http() -> Result<&'static Client> {
 fn direct_transfer_http() -> Result<&'static Client> {
     Ok(crate::http_client::direct_transfer_http())
 }
+
+async fn send_baidu(
+    label: &str,
+    primary: &'static Client,
+    fallback: &'static Client,
+    build: impl Fn(&'static Client) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response> {
+    match build(primary).send().await {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            eprintln!(
+                "{label} via default client failed ({}), retrying directly without proxy...",
+                err.without_url()
+            );
+            build(fallback)
+                .send()
+                .await
+                .map_err(|e| NimbusError::from(e.without_url()))
+        }
+    }
+}
+
 struct TemporaryFile(PathBuf);
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
@@ -96,23 +118,19 @@ pub async fn exchange_baidu_code(code: &str) -> Result<BaiduCredential> {
         ("client_secret", config.secret_key.as_str()),
         ("redirect_uri", config.redirect_uri.as_str()),
     ];
-    let request_send = match http()?
-        .post("https://openapi.baidu.com/oauth/2.0/token")
-        .form(&form)
-        .send()
-        .await
-    {
-        Ok(res) => Ok(res),
-        Err(err) => {
-            eprintln!("Baidu token exchange via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_http()?
+    let response: BaiduTokenResponse = send_baidu(
+        "Baidu token exchange",
+        http()?,
+        direct_http()?,
+        |client| {
+            client
                 .post("https://openapi.baidu.com/oauth/2.0/token")
                 .form(&form)
-                .send()
-                .await
-        }
-    };
-    let response: BaiduTokenResponse = request_send?.json().await?;
+        },
+    )
+    .await?
+    .json()
+    .await?;
     response.into_credential(None)
 }
 
@@ -124,23 +142,19 @@ async fn refresh_baidu(credential: &BaiduCredential) -> Result<BaiduCredential> 
         ("client_id", config.app_key.as_str()),
         ("client_secret", config.secret_key.as_str()),
     ];
-    let request_send = match http()?
-        .post("https://openapi.baidu.com/oauth/2.0/token")
-        .form(&form)
-        .send()
-        .await
-    {
-        Ok(res) => Ok(res),
-        Err(err) => {
-            eprintln!("Baidu token refresh via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_http()?
+    let response: BaiduTokenResponse = send_baidu(
+        "Baidu token refresh",
+        http()?,
+        direct_http()?,
+        |client| {
+            client
                 .post("https://openapi.baidu.com/oauth/2.0/token")
                 .form(&form)
-                .send()
-                .await
-        }
-    };
-    let response: BaiduTokenResponse = request_send?.json().await?;
+        },
+    )
+    .await?
+    .json()
+    .await?;
     // A revoked grant (password change, de-authorization) cannot refresh; only a new login helps.
     if matches!(
         response.error.as_deref(),
@@ -223,22 +237,10 @@ pub async fn validate(provider: &str, token: &str) -> Result<()> {
         _ => return Err(NimbusError::Validation("未知的网盘类型".into())),
     };
     let response = if provider == "baidu" {
-        match http()?
-            .get(url)
-            .query(&[("access_token", token)])
-            .send()
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                eprintln!("Baidu validate via default client failed ({}), retrying directly without proxy...", err.without_url());
-                direct_http()?
-                    .get(url)
-                    .query(&[("access_token", token)])
-                    .send()
-                    .await?
-            }
-        }
+        send_baidu("Baidu validate", http()?, direct_http()?, |client| {
+            client.get(url).query(&[("access_token", token)])
+        })
+        .await?
     } else {
         http()?.get(url).bearer_auth(token).send().await?
     };
@@ -313,22 +315,12 @@ pub async fn baidu_download_url(token: &str, fs_id: u64) -> Result<String> {
         ("fsids", fsids.as_str()),
         ("dlink", "1"),
     ];
-    let response = match http()?
-        .get("https://pan.baidu.com/rest/2.0/xpan/multimedia")
-        .query(&query)
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Baidu download URL via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_http()?
-                .get("https://pan.baidu.com/rest/2.0/xpan/multimedia")
-                .query(&query)
-                .send()
-                .await?
-        }
-    };
+    let response = send_baidu("Baidu download URL", http()?, direct_http()?, |client| {
+        client
+            .get("https://pan.baidu.com/rest/2.0/xpan/multimedia")
+            .query(&query)
+    })
+    .await?;
     if !response.status().is_success() {
         return Err(NimbusError::Validation(format!(
             "百度网盘读取下载地址失败：HTTP {}",
@@ -374,23 +366,12 @@ async fn list_baidu_directory(
             ("limit", page_size.to_string()),
             ("web", "0".to_owned()),
         ];
-        let response = match http
-            .get("https://pan.baidu.com/rest/2.0/xpan/file")
-            .query(&query)
-            .send()
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                eprintln!("Baidu list directory via default client failed ({}), retrying directly without proxy...", err.without_url());
-                direct_http()?
-                    .get("https://pan.baidu.com/rest/2.0/xpan/file")
-                    .query(&query)
-                    .send()
-                    .await
-                    .map_err(reqwest::Error::without_url)?
-            }
-        };
+        let response = send_baidu("Baidu list directory", http, direct_http()?, |client| {
+            client
+                .get("https://pan.baidu.com/rest/2.0/xpan/file")
+                .query(&query)
+        })
+        .await?;
         if !response.status().is_success() {
             return Err(NimbusError::Validation(format!(
                 "百度网盘读取目录失败：HTTP {}",
@@ -551,25 +532,13 @@ pub async fn copy_baidu(token: &str, source: &str, destination_directory: &str) 
         ("opera", "copy"),
     ];
     let form = [("async", "0"), ("filelist", file_list.as_str())];
-    let res = match http()?
-        .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&query)
-        .form(&form)
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Baidu copy via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_http()?
-                .post("https://pan.baidu.com/rest/2.0/xpan/file")
-                .query(&query)
-                .form(&form)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?
-        }
-    };
+    let res = send_baidu("Baidu copy", http()?, direct_http()?, |client| {
+        client
+            .post("https://pan.baidu.com/rest/2.0/xpan/file")
+            .query(&query)
+            .form(&form)
+    })
+    .await?;
     if !res.status().is_success() {
         return Err(NimbusError::Validation(format!(
             "百度网盘复制失败：HTTP {}",
@@ -613,25 +582,13 @@ pub async fn create_baidu_folder(token: &str, parent: &str, name: &str) -> Resul
         ("block_list", "[]"),
         ("rtype", BAIDU_RENAME_ON_CONFLICT),
     ];
-    let res = match http()?
-        .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&query)
-        .form(&form)
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Baidu create folder via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_http()?
-                .post("https://pan.baidu.com/rest/2.0/xpan/file")
-                .query(&query)
-                .form(&form)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?
-        }
-    };
+    let res = send_baidu("Baidu create folder", http()?, direct_http()?, |client| {
+        client
+            .post("https://pan.baidu.com/rest/2.0/xpan/file")
+            .query(&query)
+            .form(&form)
+    })
+    .await?;
     if !res.status().is_success() {
         return Err(NimbusError::Validation(format!(
             "百度网盘新建文件夹失败：HTTP {}",
@@ -714,25 +671,13 @@ async fn upload_baidu_file_as(token: &str, local_path: &Path, remote_path: &str,
         ("block_list", block_list.as_str()),
         ("rtype", rtype),
     ];
-    let precreate_res = match http()?
-        .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&precreate_query)
-        .form(&precreate_form)
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Baidu precreate via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_http()?
-                .post("https://pan.baidu.com/rest/2.0/xpan/file")
-                .query(&precreate_query)
-                .form(&precreate_form)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?
-        }
-    };
+    let precreate_res = send_baidu("Baidu precreate", http()?, direct_http()?, |client| {
+        client
+            .post("https://pan.baidu.com/rest/2.0/xpan/file")
+            .query(&precreate_query)
+            .form(&precreate_form)
+    })
+    .await?;
     if !precreate_res.status().is_success() {
         return Err(NimbusError::Validation(format!(
             "百度网盘预创建失败：HTTP {}",
@@ -785,25 +730,18 @@ async fn upload_baidu_file_as(token: &str, local_path: &Path, remote_path: &str,
             ("uploadid", upload_id.to_owned()),
             ("partseq", part.to_string()),
         ];
-        let response = match transfer_http()?
-            .post("https://d.pcs.baidu.com/rest/2.0/pcs/superfile2")
-            .query(&upload_query)
-            .multipart(make_form())
-            .send()
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                eprintln!("Baidu superfile2 via default client failed ({}), retrying directly without proxy...", err.without_url());
-                direct_transfer_http()?
+        let response = send_baidu(
+            "Baidu superfile2",
+            transfer_http()?,
+            direct_transfer_http()?,
+            |client| {
+                client
                     .post("https://d.pcs.baidu.com/rest/2.0/pcs/superfile2")
                     .query(&upload_query)
                     .multipart(make_form())
-                    .send()
-                    .await
-                    .map_err(reqwest::Error::without_url)?
-            }
-        };
+            },
+        )
+        .await?;
         if !response.status().is_success() {
             return Err(NimbusError::Validation(format!(
                 "百度网盘分片上传失败：HTTP {}",
@@ -830,25 +768,13 @@ async fn upload_baidu_file_as(token: &str, local_path: &Path, remote_path: &str,
         ("block_list", block_list.as_str()),
         ("rtype", rtype),
     ];
-    let created_res = match http()?
-        .post("https://pan.baidu.com/rest/2.0/xpan/file")
-        .query(&create_query)
-        .form(&create_form)
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Baidu create upload via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_http()?
-                .post("https://pan.baidu.com/rest/2.0/xpan/file")
-                .query(&create_query)
-                .form(&create_form)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?
-        }
-    };
+    let created_res = send_baidu("Baidu create upload", http()?, direct_http()?, |client| {
+        client
+            .post("https://pan.baidu.com/rest/2.0/xpan/file")
+            .query(&create_query)
+            .form(&create_form)
+    })
+    .await?;
     if !created_res.status().is_success() {
         return Err(NimbusError::Validation(format!(
             "百度网盘合并上传失败：HTTP {}",
@@ -913,17 +839,13 @@ fn signed_dlink(dlink: &str, token: &str) -> Result<url::Url> {
 async fn download_baidu_file(token: &str, fs_id: u64, target: &Path) -> Result<()> {
     let url = signed_dlink(&baidu_download_url(token, fs_id).await?, token)?;
     // Errors leave out the URL: it carries the access token.
-    let mut response = match transfer_http()?.get(url.clone()).send().await {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Baidu transfer via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_transfer_http()?
-                .get(url)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?
-        }
-    };
+    let mut response = send_baidu(
+        "Baidu transfer",
+        transfer_http()?,
+        direct_transfer_http()?,
+        |client| client.get(url.clone()),
+    )
+    .await?;
     if !response.status().is_success() {
         return Err(NimbusError::Validation(format!(
             "百度网盘下载失败：HTTP {}",
@@ -960,17 +882,13 @@ async fn download_baidu_file(token: &str, fs_id: u64, target: &Path) -> Result<(
 /// The contents of a small Baidu file (a sync file), read into memory.
 pub async fn read_baidu_file(token: &str, fs_id: u64) -> Result<Vec<u8>> {
     let url = signed_dlink(&baidu_download_url(token, fs_id).await?, token)?;
-    let response = match transfer_http()?.get(url.clone()).send().await {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Baidu read via default client failed ({}), retrying directly without proxy...", err.without_url());
-            direct_transfer_http()?
-                .get(url)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?
-        }
-    };
+    let response = send_baidu(
+        "Baidu read",
+        transfer_http()?,
+        direct_transfer_http()?,
+        |client| client.get(url.clone()),
+    )
+    .await?;
     if !response.status().is_success() {
         return Err(NimbusError::Validation(format!(
             "百度网盘下载失败：HTTP {}",
@@ -990,23 +908,12 @@ pub async fn account_identity(provider: &str, token: &str) -> Result<String> {
     let value: serde_json::Value = match provider {
         "baidu" => {
             let query = [("method", "uinfo"), ("access_token", token)];
-            let res = match http()?
-                .get("https://pan.baidu.com/rest/2.0/xpan/nas")
-                .query(&query)
-                .send()
-                .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    eprintln!("Baidu account identity via default client failed ({}), retrying directly without proxy...", err.without_url());
-                    direct_http()?
-                        .get("https://pan.baidu.com/rest/2.0/xpan/nas")
-                        .query(&query)
-                        .send()
-                        .await
-                        .map_err(reqwest::Error::without_url)?
-                }
-            };
+            let res = send_baidu("Baidu account identity", http()?, direct_http()?, |client| {
+                client
+                    .get("https://pan.baidu.com/rest/2.0/xpan/nas")
+                    .query(&query)
+            })
+            .await?;
             if !res.status().is_success() {
                 return Err(NimbusError::Validation(format!(
                     "读取百度网盘账号信息失败：HTTP {}",

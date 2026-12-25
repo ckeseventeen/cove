@@ -144,8 +144,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            credentials::ai_key_load,
-            credentials::ai_key_save,
             commands::library::app_status,
             commands::library::playback_recent,
             commands::library::metadata_cached_movies,

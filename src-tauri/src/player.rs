@@ -157,6 +157,7 @@ enum MediaWait {
 #[derive(Clone)]
 pub struct PlayerController {
     socket_path: PathBuf,
+    ipc: Arc<Mutex<IpcClient>>,
     gate: Arc<tokio::sync::Mutex<()>>,
     generation: Arc<AtomicU64>,
     snapshot: Arc<Mutex<Option<PlayerStatus>>>,
@@ -195,11 +196,14 @@ pub struct PlayerStatus {
 
 impl PlayerController {
     pub fn new() -> Self {
+        let socket_path = native::ipc_path();
+        let ipc = Arc::new(Mutex::new(IpcClient::new(socket_path.clone())));
         Self {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
             snapshot: Arc::new(Mutex::new(None)),
-            socket_path: native::ipc_path(),
+            socket_path,
+            ipc,
             current_file_id: Arc::new(Mutex::new(None)),
             native_handle: Arc::new(Mutex::new(None)),
             native_view: Arc::new(Mutex::new(None)),
@@ -225,15 +229,16 @@ impl PlayerController {
 
     async fn send_subtitle(&self, path: &str, title: Option<&str>) -> Result<()> {
         let command = json!(["sub-add", path, "select", title.unwrap_or("AI 字幕")]);
-        let socket = self.socket_path.clone();
+        let ipc = Arc::clone(&self.ipc);
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
+            let mut client = ipc.lock();
             // A regenerated file replaces its earlier track instead of being listed twice.
-            let tracks = query(&socket, "track-list").unwrap_or_default();
+            let tracks = client.query("track-list").unwrap_or_default();
             for id in subtitle_tracks_from(&tracks, &path) {
-                let _ = send(&socket, json!(["sub-remove", id]));
+                let _ = client.send(json!(["sub-remove", id]));
             }
-            send(&socket, command)
+            client.send(command)
         })
         .await
         .map_err(|error| NimbusError::Internal(error.to_string()))??;
@@ -255,20 +260,54 @@ impl PlayerController {
         if self.current_file_id().as_deref() != Some(file_id) {
             return Ok(false);
         }
-        let socket = self.socket_path.clone();
+        let ipc = Arc::clone(&self.ipc);
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let tracks = query(&socket, "track-list").unwrap_or_default();
+            let mut client = ipc.lock();
+            let tracks = client.query("track-list").unwrap_or_default();
             let existing = subtitle_tracks_from(&tracks, &path);
             if let Some(&id) = existing.first() {
-                if send(&socket, json!(["sub-reload", id])).is_ok() {
+                if client.send(json!(["sub-reload", id])).is_ok() {
                     return Ok(());
                 }
                 for track_id in existing {
-                    let _ = send(&socket, json!(["sub-remove", track_id]));
+                    let _ = client.send(json!(["sub-remove", track_id]));
                 }
             }
-            send(&socket, json!(["sub-add", path, "select", "AI 字幕"]))
+            client.send(json!(["sub-add", path, "select", "AI 字幕"]))
+        })
+        .await
+        .map_err(|error| NimbusError::Internal(error.to_string()))??;
+        Ok(true)
+    }
+
+    /// Atomically mount and select `new_path` as the AI subtitle track, then remove `old_path`.
+    pub async fn replace_subtitle_path(
+        &self,
+        file_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<bool> {
+        let _permit = self.gate.lock().await;
+        if self.current_file_id().as_deref() != Some(file_id) {
+            return Ok(false);
+        }
+        let ipc = Arc::clone(&self.ipc);
+        let old_path = old_path.to_owned();
+        let new_path = new_path.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut client = ipc.lock();
+            let tracks = client.query("track-list").unwrap_or_default();
+            for id in subtitle_tracks_from(&tracks, &new_path) {
+                let _ = client.send(json!(["sub-remove", id]));
+            }
+            client.send(json!(["sub-add", &new_path, "select", "AI 字幕"]))?;
+            if old_path != new_path {
+                for id in subtitle_tracks_from(&tracks, &old_path) {
+                    let _ = client.send(json!(["sub-remove", id]));
+                }
+            }
+            Ok(())
         })
         .await
         .map_err(|error| NimbusError::Internal(error.to_string()))??;
@@ -282,9 +321,10 @@ impl PlayerController {
         if self.current_file_id().as_deref() != Some(file_id) {
             return true;
         }
-        let socket = self.socket_path.clone();
+        let ipc = Arc::clone(&self.ipc);
         tokio::task::spawn_blocking(move || {
-            let tracks = query(&socket, "track-list").unwrap_or_default();
+            let mut client = ipc.lock();
+            let tracks = client.query("track-list").unwrap_or_default();
             has_matching_subtitle(&tracks, want_chinese)
         })
         .await
@@ -296,13 +336,14 @@ impl PlayerController {
         if self.current_file_id().as_deref() != Some(file_id) {
             return Ok(false);
         }
-        let socket = self.socket_path.clone();
+        let ipc = Arc::clone(&self.ipc);
         let path = path.to_owned();
         let removed = tokio::task::spawn_blocking(move || -> bool {
-            let tracks = query(&socket, "track-list").unwrap_or_default();
+            let mut client = ipc.lock();
+            let tracks = client.query("track-list").unwrap_or_default();
             let mut removed = false;
             for id in subtitle_tracks_from(&tracks, &path) {
-                if send(&socket, json!(["sub-remove", id])).is_ok() {
+                if client.send(json!(["sub-remove", id])).is_ok() {
                     removed = true;
                 }
             }
@@ -320,19 +361,20 @@ impl PlayerController {
         if tracks.is_empty() || self.current_file_id().as_deref() != Some(file_id) {
             return Ok(false);
         }
-        let socket = self.socket_path.clone();
+        let ipc = Arc::clone(&self.ipc);
         let tracks = tracks.to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let loaded = query(&socket, "track-list").unwrap_or_default();
+            let mut client = ipc.lock();
+            let loaded = client.query("track-list").unwrap_or_default();
             for (path, title, language) in &tracks {
                 if subtitle_tracks_from(&loaded, path).is_empty() {
-                    send(&socket, json!(["sub-add", path, "auto", title, language]))?;
+                    client.send(json!(["sub-add", path, "auto", title, language]))?;
                 }
             }
-            let loaded = query(&socket, "track-list").unwrap_or_default();
+            let loaded = client.query("track-list").unwrap_or_default();
             if should_switch_to(&loaded, tracks[0].2) {
                 if let Some(id) = subtitle_tracks_from(&loaded, &tracks[0].0).first() {
-                    send(&socket, json!(["set_property", "sid", id]))?;
+                    client.send(json!(["set_property", "sid", id]))?;
                 }
             }
             Ok(())
@@ -399,6 +441,7 @@ impl PlayerController {
         native::view_clear(view);
         self.set_view_visible(&window, show_video).await?;
         let socket = self.socket_path.clone();
+        let ipc = Arc::clone(&self.ipc);
         let current_file_id = Arc::clone(&self.current_file_id);
         let native_handle = Arc::clone(&self.native_handle);
         let active_generation = Arc::clone(&self.generation);
@@ -413,43 +456,44 @@ impl PlayerController {
             );
             let mut handle_guard = native_handle.lock();
             if handle_guard.is_none() {
+                ipc.lock().disconnect();
                 let _ = fs::remove_file(&socket);
                 let handle = native::create_player(view, &socket, &log_path)?;
                 *handle_guard = Some(handle);
             }
             drop(handle_guard);
             wait_for_socket(&socket)?;
-            send(&socket, json!(["loadfile", &url, "replace"]))?;
+            ipc.lock().send(json!(["loadfile", &url, "replace"]))?;
             match wait_for_media(&socket, &url, &active_generation, generation) {
                 MediaWait::Ready => {}
                 MediaWait::Failed => {
-                    let _ = send(&socket, json!(["stop"]));
+                    let _ = ipc.lock().send(json!(["stop"]));
                     return Err(NimbusError::Validation(
                         "无法加载该媒体文件，请检查文件或网络后重试".into(),
                     ));
                 }
                 MediaWait::Cancelled => {
-                    let _ = send(&socket, json!(["stop"]));
+                    let _ = ipc.lock().send(json!(["stop"]));
                     return Err(cancelled());
                 }
                 MediaWait::TimedOut => {
-                    let _ = send(&socket, json!(["stop"]));
+                    let _ = ipc.lock().send(json!(["stop"]));
                     return Err(NimbusError::Validation(
                         "媒体连接超时，请检查网盘网络后重试".into(),
                     ));
                 }
             }
-            send(
-                &socket,
-                json!(["set_property", "speed", speed.clamp(0.25, 4.0)]),
-            )?;
-            if start_position > 1.0 {
-                send(&socket, json!(["seek", start_position, "absolute+exact"]))?;
-            }
-            send(&socket, json!(["set_property", "pause", false]))?;
-            if generation != active_generation.load(Ordering::SeqCst) {
-                let _ = send(&socket, json!(["stop"]));
-                return Err(cancelled());
+            {
+                let mut client = ipc.lock();
+                client.send(json!(["set_property", "speed", speed.clamp(0.25, 4.0)]))?;
+                if start_position > 1.0 {
+                    client.send(json!(["seek", start_position, "absolute+exact"]))?;
+                }
+                client.send(json!(["set_property", "pause", false]))?;
+                if generation != active_generation.load(Ordering::SeqCst) {
+                    let _ = client.send(json!(["stop"]));
+                    return Err(cancelled());
+                }
             }
             *current_file_id.lock() = Some(file_id);
             Ok(())
@@ -509,6 +553,7 @@ impl PlayerController {
     #[cfg(windows)]
     pub async fn shutdown(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.ipc.lock().disconnect();
         let Some(handle) = self.native_handle.lock().take() else {
             return;
         };
@@ -532,6 +577,7 @@ impl PlayerController {
     /// Tear down libmpv and remove the IPC socket when the app exits so resources do not leak.
     pub fn cleanup(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.ipc.lock().disconnect();
         let handle = self.native_handle.lock().take();
         let view = self.native_view.lock().take();
         if let Some(handle) = handle {
@@ -590,8 +636,8 @@ impl PlayerController {
             "stop" => json!(["stop"]),
             _ => return Err(NimbusError::Validation("不支持的播放器命令".into())),
         };
-        let socket = self.socket_path.clone();
-        let result = tokio::task::spawn_blocking(move || send(&socket, command))
+        let ipc = Arc::clone(&self.ipc);
+        let result = tokio::task::spawn_blocking(move || ipc.lock().send(command))
             .await
             .map_err(|error| NimbusError::Internal(format!("播放器任务失败：{error}")))?;
         if is_stop && result.is_ok() {
@@ -610,8 +656,12 @@ impl PlayerController {
 
     /// The shape of the picture being shown (width / height), for the mini-player.
     pub async fn video_aspect(&self) -> Option<f64> {
-        let socket = self.socket_path.clone();
-        let aspect = tokio::task::spawn_blocking(move || query(&socket, "video-params/aspect")).await.ok()?.ok()?;
+        let _guard = self.gate.lock().await;
+        let ipc = Arc::clone(&self.ipc);
+        let aspect = tokio::task::spawn_blocking(move || ipc.lock().query("video-params/aspect"))
+            .await
+            .ok()?
+            .ok()?;
         aspect.as_f64().filter(|value| value.is_finite() && *value > 0.0)
     }
 
@@ -621,8 +671,8 @@ impl PlayerController {
         if file_id.is_none() {
             return empty_status();
         }
-        let socket = self.socket_path.clone();
-        let result = tokio::task::spawn_blocking(move || read_status(&socket)).await;
+        let ipc = Arc::clone(&self.ipc);
+        let result = tokio::task::spawn_blocking(move || ipc.lock().read_status()).await;
         let mut status = match result {
             Ok(Ok(status)) => status,
             result => {
@@ -640,6 +690,237 @@ impl PlayerController {
         *self.snapshot.lock() = Some(status.clone());
         status
     }
+}
+
+struct IpcClient {
+    path: PathBuf,
+    reader: Option<BufReader<IpcStream>>,
+    next_id: u64,
+}
+
+impl IpcClient {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            reader: None,
+            next_id: 0,
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.reader = None;
+    }
+
+    fn ensure_connected(&mut self) -> Result<&mut BufReader<IpcStream>> {
+        if self.reader.is_none() {
+            let stream = connect(&self.path)?;
+            self.reader = Some(BufReader::new(stream));
+        }
+        Ok(self.reader.as_mut().expect("connected reader"))
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        self.next_id
+    }
+
+    fn send(&mut self, command: Value) -> Result<()> {
+        self.request(command).map(|_| ())
+    }
+
+    fn query(&mut self, property: &str) -> Result<Value> {
+        self.request(json!(["get_property", property]))
+    }
+
+    fn request(&mut self, command: Value) -> Result<Value> {
+        for attempt in 0..2 {
+            let reused = self.reader.is_some();
+            let id = self.alloc_id();
+            let line_out = format!("{}\n", json!({"command": command, "request_id": id}));
+            let reader = self.ensure_connected()?;
+            let write_res = reader
+                .get_mut()
+                .write_all(line_out.as_bytes())
+                .and_then(|()| reader.get_mut().flush());
+            if let Err(error) = write_res {
+                self.disconnect();
+                if attempt == 0 && reused {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_any_line = false;
+            loop {
+                let reader = self.reader.as_mut().expect("connected reader");
+                let line = match read_reply_line(reader, deadline) {
+                    Ok(Some(line)) => {
+                        saw_any_line = true;
+                        line
+                    }
+                    Ok(None) => {
+                        self.disconnect();
+                        return Err(NimbusError::Validation("播放器命令等待超时".into()));
+                    }
+                    Err(error) => {
+                        self.disconnect();
+                        if attempt == 0 && reused && !saw_any_line && is_disconnect_error(&error) {
+                            break;
+                        }
+                        return Err(error);
+                    }
+                };
+                let response: Value = serde_json::from_str(&line)?;
+                if response.get("request_id").and_then(Value::as_u64) != Some(id) {
+                    continue;
+                }
+                if response.get("error").and_then(Value::as_str) != Some("success") {
+                    return Err(NimbusError::Validation(format!(
+                        "播放器命令失败：{}",
+                        response["error"]
+                    )));
+                }
+                return Ok(response.get("data").cloned().unwrap_or(Value::Null));
+            }
+        }
+        Err(NimbusError::Validation("播放器连接已关闭".into()))
+    }
+
+    fn read_status(&mut self) -> Result<PlayerStatus> {
+        let properties = [
+            "track-list",
+            "pause",
+            "eof-reached",
+            "time-pos",
+            "duration",
+            "speed",
+            "volume",
+            "sub-delay",
+            "sub-scale",
+        ];
+        let mut values = std::collections::HashMap::new();
+        'attempt: for attempt in 0..2 {
+            values.clear();
+            let reused = self.reader.is_some();
+            let mut id_to_prop = std::collections::HashMap::new();
+            let mut batch = String::new();
+            for property in &properties {
+                let id = self.alloc_id();
+                id_to_prop.insert(id, *property);
+                batch.push_str(&format!(
+                    "{}\n",
+                    json!({"command":["get_property", property], "request_id": id})
+                ));
+            }
+            let reader = self.ensure_connected()?;
+            let write_res = reader
+                .get_mut()
+                .write_all(batch.as_bytes())
+                .and_then(|()| reader.get_mut().flush());
+            if let Err(error) = write_res {
+                self.disconnect();
+                if attempt == 0 && reused {
+                    continue 'attempt;
+                }
+                return Err(error.into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_any_line = false;
+            while values.len() < properties.len() {
+                let reader = self.reader.as_mut().expect("connected reader");
+                let line = match read_reply_line(reader, deadline) {
+                    Ok(Some(line)) => {
+                        saw_any_line = true;
+                        line
+                    }
+                    Ok(None) => {
+                        self.disconnect();
+                        return Err(NimbusError::Validation("播放器状态等待超时".into()));
+                    }
+                    Err(error) => {
+                        self.disconnect();
+                        if attempt == 0 && reused && !saw_any_line && is_disconnect_error(&error) {
+                            continue 'attempt;
+                        }
+                        return Err(error);
+                    }
+                };
+                let value: Value = serde_json::from_str(&line)?;
+                if let Some(prop) = value
+                    .get("request_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| id_to_prop.get(&id).copied())
+                {
+                    values.insert(prop, value.get("data").cloned().unwrap_or(Value::Null));
+                }
+            }
+            break;
+        }
+        let get = |name: &str| values.get(name).cloned().unwrap_or(Value::Null);
+        let tracks = get("track-list")
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|track| {
+                let kind = track.get("type")?.as_str()?.to_owned();
+                if !matches!(kind.as_str(), "audio" | "sub") {
+                    return None;
+                }
+                Some(PlayerTrack {
+                    id: track.get("id")?.as_i64()?,
+                    kind,
+                    title: track
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未命名轨道")
+                        .to_owned(),
+                    language: track
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    selected: track
+                        .get("selected")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect();
+        Ok(PlayerStatus {
+            file_id: None,
+            error: None,
+            running: true,
+            paused: get("pause").as_bool().unwrap_or(false),
+            eof_reached: get("eof-reached").as_bool().unwrap_or(false),
+            position: get("time-pos").as_f64().unwrap_or_default(),
+            duration: get("duration").as_f64().unwrap_or_default(),
+            speed: get("speed").as_f64().unwrap_or(1.0),
+            volume: get("volume").as_f64().unwrap_or(100.0),
+            sub_delay: get("sub-delay").as_f64().unwrap_or(0.0),
+            sub_scale: get("sub-scale").as_f64().unwrap_or(1.0),
+            tracks,
+        })
+    }
+}
+
+fn is_disconnect_error(error: &NimbusError) -> bool {
+    matches!(error, NimbusError::Validation(message) if message == "播放器连接已关闭")
+        || matches!(
+            error,
+            NimbusError::Io(io_err)
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::NotConnected
+                )
+        )
 }
 
 fn wait_for_socket(path: &Path) -> Result<()> {
@@ -692,31 +973,20 @@ fn connect(path: &Path) -> Result<IpcStream> {
     ipc_connect(path)
 }
 
+#[cfg(all(test, unix))]
 fn send(path: &Path, command: Value) -> Result<()> {
-    request(path, command).map(|_| ())
+    IpcClient::new(path.to_path_buf()).send(command)
 }
-fn request(path: &Path, command: Value) -> Result<Value> {
-    let mut stream = connect(path)?;
-    writeln!(stream, "{}", json!({"command": command, "request_id": 1}))?;
-    let mut reader = BufReader::new(stream);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let Some(line) = read_reply_line(&mut reader, deadline)? else {
-            return Err(NimbusError::Validation("播放器命令等待超时".into()));
-        };
-        let response: Value = serde_json::from_str(&line)?;
-        if response.get("request_id").and_then(Value::as_i64) != Some(1) {
-            continue;
-        }
-        if response.get("error").and_then(Value::as_str) != Some("success") {
-            return Err(NimbusError::Validation(format!(
-                "播放器命令失败：{}",
-                response["error"]
-            )));
-        }
-        return Ok(response.get("data").cloned().unwrap_or(Value::Null));
-    }
+
+fn query(path: &Path, property: &str) -> Result<Value> {
+    IpcClient::new(path.to_path_buf()).query(property)
 }
+
+#[cfg(all(test, unix))]
+fn read_status(path: &Path) -> Result<PlayerStatus> {
+    IpcClient::new(path.to_path_buf()).read_status()
+}
+
 /// One line from mpv, waiting until `deadline`. The socket's 1 s read timeout only
 /// paces the wait; a slow reply (seeking in a buffering cloud stream) is not an error.
 fn read_reply_line(
@@ -747,9 +1017,6 @@ fn read_reply_line(
             Err(error) => return Err(error.into()),
         }
     }
-}
-fn query(path: &Path, property: &str) -> Result<Value> {
-    request(path, json!(["get_property", property]))
 }
 /// Whether a found subtitle in `language` should replace what is on: always when nothing is, and a
 /// Chinese one over a track in another language. A Chinese track or an AI subtitle stays.
@@ -836,91 +1103,6 @@ fn empty_status() -> PlayerStatus {
         sub_scale: 1.0,
         tracks: Vec::new(),
     }
-}
-fn read_status(path: &Path) -> Result<PlayerStatus> {
-    let properties = [
-        "track-list",
-        "pause",
-        "eof-reached",
-        "time-pos",
-        "duration",
-        "speed",
-        "volume",
-        "sub-delay",
-        "sub-scale",
-    ];
-    let mut stream = connect(path)?;
-    for (index, property) in properties.iter().enumerate() {
-        writeln!(
-            stream,
-            "{}",
-            json!({"command":["get_property", property], "request_id":index + 1})
-        )?;
-    }
-    let mut reader = BufReader::new(stream);
-    let mut values = std::collections::HashMap::new();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while values.len() < properties.len() {
-        let Some(line) = read_reply_line(&mut reader, deadline)? else {
-            return Err(NimbusError::Validation("播放器状态等待超时".into()));
-        };
-        let value: Value = serde_json::from_str(&line)?;
-        if let Some(id) = value
-            .get("request_id")
-            .and_then(Value::as_u64)
-            .filter(|id| *id >= 1 && *id <= properties.len() as u64)
-        {
-            values.insert(
-                properties[id as usize - 1],
-                value.get("data").cloned().unwrap_or(Value::Null),
-            );
-        }
-    }
-    let get = |name: &str| values.get(name).cloned().unwrap_or(Value::Null);
-    let tracks = get("track-list")
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|track| {
-            let kind = track.get("type")?.as_str()?.to_owned();
-            if !matches!(kind.as_str(), "audio" | "sub") {
-                return None;
-            }
-            Some(PlayerTrack {
-                id: track.get("id")?.as_i64()?,
-                kind,
-                title: track
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("未命名轨道")
-                    .to_owned(),
-                language: track
-                    .get("lang")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                selected: track
-                    .get("selected")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            })
-        })
-        .collect();
-    Ok(PlayerStatus {
-        file_id: None,
-        error: None,
-        running: true,
-        paused: get("pause").as_bool().unwrap_or(false),
-        eof_reached: get("eof-reached").as_bool().unwrap_or(false),
-        position: get("time-pos").as_f64().unwrap_or_default(),
-        duration: get("duration").as_f64().unwrap_or_default(),
-        speed: get("speed").as_f64().unwrap_or(1.0),
-        volume: get("volume").as_f64().unwrap_or(100.0),
-        sub_delay: get("sub-delay").as_f64().unwrap_or(0.0),
-        sub_scale: get("sub-scale").as_f64().unwrap_or(1.0),
-        tracks,
-    })
 }
 
 // These talk to a stand-in mpv over a Unix socket.

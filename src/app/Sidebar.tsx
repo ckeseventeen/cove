@@ -1,7 +1,22 @@
 import { forwardRef, useRef, useState } from "react";
-import { CalendarPlus, Clapperboard, FileText, GraduationCap, History, House, ListMusic, LoaderCircle, Music, PanelLeft, Plus, TrendingUp } from "lucide-react";
-import { showContextMenu } from "../lib/native";
-import { shortcutLabel } from "../lib/platform";
+import {
+  CalendarPlus,
+  CircleHelp,
+  Clapperboard,
+  FileText,
+  GraduationCap,
+  History,
+  House,
+  ListMusic,
+  LoaderCircle,
+  Music,
+  PanelLeft,
+  Plus,
+  Settings,
+  TrendingUp,
+} from "lucide-react";
+import { isTauri, showContextMenu } from "../lib/native";
+import { isWindows, shortcutLabel } from "../lib/platform";
 import type { Account, MediaFile, MediaSource, Playlist, SmartListKind } from "../lib/nimbus";
 import { SMART_LISTS } from "../views/SmartPlaylistView";
 import { usePlayer } from "../player/PlayerProvider";
@@ -103,18 +118,38 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const active = sidebarKey(route);
   const current = (key: string) => (active === key ? "page" : undefined);
+  const showBrand = isWindows || !isTauri();
   const songsOf = (playlist: Playlist) =>
     playlist.fileIds.map((id) => library.filesById.get(id)).filter((file): file is MediaFile => file?.mediaKind === "music");
 
   return (
     <aside className="sidebar" aria-label="边栏">
-      <div className="sidebar-header" data-tauri-drag-region onMouseDown={onWindowMouseDown}>
+      <div className={`sidebar-header ${showBrand ? "with-brand" : ""}`} data-tauri-drag-region onMouseDown={onWindowMouseDown}>
+        {showBrand && (
+          <div className="sidebar-brand" aria-hidden="true">
+            <span className="sidebar-brand-mark">
+              <svg width="16" height="16" viewBox="0 0 64 64" fill="none">
+                <path d="M12 39c6-9 14-9 20 0s14 9 20 0" stroke="currentColor" strokeWidth="6" strokeLinecap="round" />
+                <path d="M12 24c6-7 14-7 20 0s14 7 20 0" stroke="currentColor" strokeOpacity="0.68" strokeWidth="5" strokeLinecap="round" />
+              </svg>
+            </span>
+            <span className="sidebar-brand-name">Cove</span>
+          </div>
+        )}
         <button className="icon-btn" title={`隐藏边栏 (${shortcutLabel("⌃⌘S")})`} aria-label="隐藏边栏" onClick={onToggleSidebar}>
           <PanelLeft size={17} />
         </button>
       </div>
       <div className="sidebar-search">
-        <SearchField ref={searchRef} value={query} onChange={onQuery} onKeyDown={onSearchKey} placeholder="搜索" ariaLabel="搜索资料库" />
+        <SearchField
+          ref={searchRef}
+          value={query}
+          onChange={onQuery}
+          onKeyDown={onSearchKey}
+          placeholder="搜索资料库"
+          ariaLabel="搜索资料库"
+          hint={shortcutLabel("⌘F")}
+        />
       </div>
       <nav className="sidebar-scroll">
         <section className="sidebar-section">
@@ -299,6 +334,17 @@ export const Sidebar = forwardRef<HTMLInputElement, Props>(function Sidebar(
           </section>
         )}
       </nav>
+      <footer className="sidebar-footer" aria-label="快捷入口">
+        <button className="sidebar-item footer-item" aria-current={current("settings")} onClick={() => onNavigate({ name: "settings" })}>
+          <Settings size={15} />
+          <span className="label">设置</span>
+          <span className="trailing">{shortcutLabel("⌘,")}</span>
+        </button>
+        <button className="sidebar-item footer-item" aria-current={current("help")} onClick={() => onNavigate({ name: "help" })}>
+          <CircleHelp size={15} />
+          <span className="label">帮助</span>
+        </button>
+      </footer>
     </aside>
   );
 });

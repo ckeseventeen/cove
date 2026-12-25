@@ -74,5 +74,8 @@ jobs:
             gh release upload $env:GITHUB_REF_NAME $installer --clobber
           } else {
             gh release create $env:GITHUB_REF_NAME $installer --title "Cove $env:GITHUB_REF_NAME" --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              gh release upload $env:GITHUB_REF_NAME $installer --clobber
+            }
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

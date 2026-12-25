@@ -1,7 +1,9 @@
 import {
   ListMusic,
   LoaderCircle,
+  Maximize2,
   MessageSquareQuote,
+  Minimize2,
   Music2,
   Pause,
   Play,
@@ -94,7 +96,7 @@ export function TransportButtons({ size = 16, extended = true }: { size?: number
       <button className="icon-btn" disabled={!music || !!player.openingId} title="上一首" aria-label="上一首" onClick={player.previous}>
         <SkipBack size={size} fill="currentColor" strokeWidth={0} />
       </button>
-      <PlayPauseButton size={size + 4} />
+      <PlayPauseButton size={size + 2} />
       <button className="icon-btn" disabled={!canNext || !!player.openingId} title="下一首" aria-label="下一首" onClick={player.next}>
         <SkipForward size={size} fill="currentColor" strokeWidth={0} />
       </button>
@@ -144,68 +146,71 @@ export function VolumeControl({ slider = true }: { slider?: boolean }) {
   );
 }
 
-/** Toolbar centre: shown only while a song plays — transport and the "LCD". */
-export function PlayerCenter() {
+/** Floating bottom glass music dock: shown while a song plays, over both library and Now Playing. */
+export function MusicDock() {
   const player = usePlayer();
   const file = player.nowPlaying && !player.isVideo ? player.nowPlaying : null;
-  if (!file) return <div />;
+  if (!file) return null;
   const fallback = songParts(file);
   const title = player.metadata?.title || fallback.title;
   const artist = player.metadata?.artist || fallback.artist;
   const album = player.metadata?.album || "";
   const failed = !!player.error && !player.openingId;
   return (
-    <div className="mini-player">
-      <TransportButtons extended={false} />
-      <div className="lcd">
+    <div className="music-dock" role="region" aria-label="音乐播放控制">
+      <div className="dock-track">
         <button
-          className="lcd-art"
+          className="dock-art"
           title={player.fullScreen ? "返回资料库" : "显示正在播放"}
           aria-label={player.fullScreen ? "返回资料库" : "显示正在播放"}
           aria-pressed={player.fullScreen}
           onClick={() => player.setFullScreen(!player.fullScreen)}
         >
-          <Artwork url={player.metadata?.artworkUrl} size={38} />
+          <Artwork url={player.metadata?.artworkUrl} size={46} />
+          <span className="dock-art-overlay" aria-hidden="true">
+            {player.fullScreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </span>
         </button>
-        <div className="lcd-body">
-          <div className="lcd-title truncate" title={title}>
+        <div className="dock-meta">
+          <button
+            className="dock-title truncate"
+            title={title}
+            onClick={() => player.setFullScreen(!player.fullScreen)}
+          >
             {title}
+          </button>
+          <div className={`dock-subtitle truncate ${failed ? "error" : ""}`}>
+            {failed ? player.error : [artist || "未知艺人", album].filter(Boolean).join(" · ")}
           </div>
-          <div className={`lcd-subtitle truncate ${failed ? "error" : ""}`}>
-            {failed ? player.error : [artist || "未知艺人", album].filter(Boolean).join(" — ")}
-          </div>
-          <ProgressBar className="lcd-progress" />
         </div>
       </div>
-    </div>
-  );
-}
 
-/** Toolbar trailing: volume and the lyrics / up next inspector toggles, only while a song plays. */
-export function PlayerTools() {
-  const player = usePlayer();
-  if (!player.nowPlaying || player.isVideo) return null;
-  return (
-    <div className="player-tools">
-      <VolumeControl />
-      <button
-        className="icon-btn"
-        aria-pressed={player.panel === "lyrics"}
-        title="歌词"
-        aria-label="歌词"
-        onClick={() => player.togglePanel("lyrics")}
-      >
-        <MessageSquareQuote size={16} />
-      </button>
-      <button
-        className="icon-btn"
-        aria-pressed={player.panel === "queue"}
-        title="待播清单"
-        aria-label="待播清单"
-        onClick={() => player.togglePanel("queue")}
-      >
-        <ListMusic size={17} />
-      </button>
+      <div className="dock-center">
+        <TransportButtons size={16} extended />
+        <ProgressBar className="dock-progress" />
+      </div>
+
+      <div className="dock-tools">
+        <VolumeControl />
+        <button
+          className="icon-btn"
+          aria-pressed={player.panel === "lyrics"}
+          title="歌词"
+          aria-label="歌词"
+          onClick={() => player.togglePanel("lyrics")}
+        >
+          <MessageSquareQuote size={16} />
+        </button>
+        <button
+          className="icon-btn"
+          aria-pressed={player.panel === "queue"}
+          title="待播清单"
+          aria-label="待播清单"
+          onClick={() => player.togglePanel("queue")}
+        >
+          <ListMusic size={17} />
+        </button>
+      </div>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Film, LoaderCircle, Play } from "lucide-react";
+import { Check, Film, LoaderCircle, Play, Star } from "lucide-react";
 import type { Route } from "../app/navigation";
 import type { Library } from "../app/useLibrary";
 import { plural } from "../lib/format";
@@ -296,6 +296,12 @@ function MovieCard({
             <span className="poster-fallback">
               <Film size={22} strokeWidth={1.4} />
               <span>{work.title}</span>
+            </span>
+          )}
+          {metadata && metadata.rating > 0 && (
+            <span className="poster-rating" aria-label={`评分 ${metadata.rating.toFixed(1)}`}>
+              <Star size={10} fill="currentColor" strokeWidth={0} />
+              {metadata.rating.toFixed(1)}
             </span>
           )}
           {progress.done ? (

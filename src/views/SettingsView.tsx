@@ -6,7 +6,19 @@ import type { Library } from "../app/useLibrary";
 import { aiLanguageLabel, providerLabel as aiProviderLabel } from "../lib/aiSubtitles";
 import { formatBytes, formatRelative, plural } from "../lib/format";
 import { providerLabel } from "../lib/media";
-import { showContextMenu } from "../lib/native";
+import {
+  ACCENT_PRESETS,
+  applyAppearance,
+  loadAccent,
+  loadThemeMode,
+  saveAccent,
+  saveThemeMode,
+  subscribeAppearanceStorage,
+  systemPrefersDark,
+  type AccentPreset,
+  type ThemeMode,
+} from "../lib/appearance";
+import { showContextMenu, setNativeWindowTheme } from "../lib/native";
 import {
   clearMetadataCache,
   getAiSubtitleSettings,
@@ -23,7 +35,7 @@ import {
   type UiZoom,
 } from "../lib/nimbus";
 import { shortcutLabel, SYSTEM } from "../lib/platform";
-import { Popup } from "../ui/controls";
+import { Popup, Segmented } from "../ui/controls";
 import { ProviderGlyph } from "../ui/glyphs";
 import type { Notify } from "../ui/Toasts";
 import { AddStorageSheet } from "./AddStorageSheet";
@@ -60,7 +72,44 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [syncSheet, setSyncSheet] = useState(false);
   const [zoom, setZoom] = useState<UiZoom | null>(null);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode);
+  const [accent, setAccent] = useState<AccentPreset>(loadAccent);
+  const [systemDark, setSystemDark] = useState<boolean>(systemPrefersDark);
   const { status } = library;
+
+  useEffect(() => {
+    const query = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    if (query) {
+      const update = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+      setSystemDark(query.matches);
+      query.addEventListener("change", update);
+      const offStorage = subscribeAppearanceStorage((nextMode, nextAccent) => {
+        setThemeMode(nextMode);
+        setAccent(nextAccent);
+      });
+      return () => {
+        query.removeEventListener("change", update);
+        offStorage();
+      };
+    }
+    return subscribeAppearanceStorage((nextMode, nextAccent) => {
+      setThemeMode(nextMode);
+      setAccent(nextAccent);
+    });
+  }, []);
+
+  const changeThemeMode = (next: ThemeMode) => {
+    setThemeMode(next);
+    saveThemeMode(next);
+    applyAppearance(next, loadAccent());
+    setNativeWindowTheme(next);
+  };
+
+  const changeAccent = (next: AccentPreset) => {
+    setAccent(next);
+    saveAccent(next);
+    applyAppearance(loadThemeMode(), next);
+  };
 
   useEffect(() => {
     let live = true;
@@ -341,6 +390,64 @@ export function SettingsView({ library, notify, onNavigate, onAddStorage, onRemo
         <p className="group-footer">
           每台电脑选同一个网盘和文件夹即可，每隔几分钟自动同步。本机磁盘上的文件夹不参与同步，密码和授权也不会离开这台电脑。
         </p>
+      </section>
+
+      <section className="group">
+        <h2 className="group-title">外观</h2>
+        <div className="group-box">
+          <div className="group-row">
+            <span className="row-main">
+              <span className="row-title">外观模式</span>
+              <span className="row-subtitle">
+                {themeMode === "system"
+                  ? `跟随系统（当前为${systemDark ? "深色" : "浅色"}）`
+                  : themeMode === "dark"
+                    ? "始终使用深色影院模式"
+                    : "始终使用浅色通透模式"}
+              </span>
+            </span>
+            <Segmented<ThemeMode>
+              ariaLabel="外观模式"
+              value={themeMode}
+              onChange={changeThemeMode}
+              options={[
+                { value: "system", label: "跟随系统" },
+                { value: "light", label: "浅色" },
+                { value: "dark", label: "深色" },
+              ]}
+            />
+          </div>
+          <div className="group-row">
+            <span className="row-main">
+              <span className="row-title">主题强调色</span>
+              <span className="row-subtitle">应用于按钮、进度条、选中态与视频控制栏</span>
+            </span>
+            <div className="accent-swatches" role="radiogroup" aria-label="主题强调色">
+              {ACCENT_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={accent === preset.id}
+                  className={`accent-swatch ${accent === preset.id ? "active" : ""}`}
+                  onClick={() => changeAccent(preset.id)}
+                >
+                  <span
+                    className="accent-swatch-dot"
+                    style={{
+                      background:
+                        themeMode === "dark" || (themeMode === "system" && systemDark)
+                          ? preset.swatchDark
+                          : preset.swatchLight,
+                    }}
+                    aria-hidden="true"
+                  />
+                  <span>{preset.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       </section>
 
       <section className="group">

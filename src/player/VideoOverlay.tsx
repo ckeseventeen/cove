@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Captions, ListVideo, LoaderCircle, Pause, PictureInPicture2, Play, Sparkles, Trash2, Volume1, Volume2, VolumeX } from "lucide-react";
-import { cleanWorkTitle, compareSeasons, displayTitleOf, episodeLabel, episodeNumberOf, episodeOf, lookupNameOf, seasonLabel, seasonOf, videoQueue } from "../lib/media";
+import { buildMovieWorks, cleanWorkTitle, compareSeasons, displayTitleOf, episodeLabel, episodeNumberOf, episodeOf, lookupNameOf, seasonLabel, seasonOf, videoQueue } from "../lib/media";
 import { formatClock } from "../lib/format";
 import { isEditableTarget, onMenuAction, showContextMenu, type MenuEntry } from "../lib/native";
 import { onlyPrimaryKey, shortcutLabel } from "../lib/platform";
@@ -18,6 +18,8 @@ import {
   isOpenCancelled,
   listMediaFiles,
   onAiSubtitlesProgress,
+  onSourceScan,
+  onSyncApplied,
   openNativePlayer,
   onPlayerFloating,
   setNowPlayingInfo,
@@ -292,6 +294,8 @@ export function VideoOverlay() {
   const currentId = useRef<string | null>(null);
   currentId.current = current?.id ?? null;
   const [allFiles, setAllFiles] = useState<MediaFile[]>([]);
+  const allFilesRef = useRef<MediaFile[]>([]);
+  allFilesRef.current = allFiles;
   const [playlist, setPlaylist] = useState<MediaFile[]>([]);
   const [status, setStatus] = useState<PlayerStatus>(EMPTY_STATUS);
   const previousVolume = useRef(100);
@@ -475,8 +479,30 @@ export function VideoOverlay() {
   }, []);
 
   useEffect(() => {
+    let disposed = false;
+    const reload = () => {
+      void listMediaFiles()
+        .then((next) => {
+          if (!disposed) setAllFiles(next);
+        })
+        .catch(() => undefined);
+    };
+    const offScan = onSourceScan((event) => {
+      if (event.phase === "finished") reload();
+    });
+    const offSync = onSyncApplied(reload);
+    return () => {
+      disposed = true;
+      offScan();
+      offSync();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!current) return;
-    void listMediaFiles().then(setAllFiles).catch(() => undefined);
+    if (allFilesRef.current.length === 0 || !allFilesRef.current.some((file) => file.id === current.id)) {
+      void listMediaFiles().then(setAllFiles).catch(() => undefined);
+    }
     void getPlayerPlaylist().then(setPlaylist).catch(() => undefined);
     const id = current.id;
     setCachedSrt(null);
@@ -494,13 +520,18 @@ export function VideoOverlay() {
       .catch(() => undefined);
   }, [current?.id]);
 
+  const movieWorks = useMemo(
+    () => buildMovieWorks(allFiles.filter((file) => file.mediaKind === "movie")),
+    [allFiles],
+  );
+
   // Folder playlists win when playing from Files; otherwise the series the file belongs to.
   const { queue, work } = useMemo(
     () =>
       current
-        ? videoQueue(current, allFiles.filter((file) => file.mediaKind === "movie"), playlist)
+        ? videoQueue(current, [], playlist, movieWorks)
         : { queue: [] as MediaFile[], work: null },
-    [allFiles, current, playlist],
+    [current, movieWorks, playlist],
   );
 
   // The library's name for the work (TMDB title and edition), looked up as its poster does.

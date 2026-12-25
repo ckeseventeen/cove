@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { FileType2, Film, LoaderCircle, Play, Plus } from "lucide-react";
+import { FileType2, Film, Info, LoaderCircle, Play, Plus, Star } from "lucide-react";
 import type { Route } from "../app/navigation";
 import type { Library } from "../app/useLibrary";
 import { courseProgress, lessonLabel } from "../lib/courses";
@@ -19,6 +19,7 @@ import { showContextMenu } from "../lib/native";
 import { openDocument, type ReadingProgress } from "../lib/nimbus";
 import type { Notify } from "../ui/Toasts";
 import { readingLabel } from "./DocumentsView";
+import { workSubtitle } from "./MoviesView";
 import { usePlayer } from "../player/PlayerProvider";
 import { EmptyState } from "../ui/controls";
 
@@ -36,6 +37,16 @@ export function HomeView({ library, notify, onNavigate, onOpenWork, onAddStorage
     () => continueWatching(library.recent, library.filesById, library.workByFileId),
     [library.recent, library.filesById, library.workByFileId],
   );
+  const heroResume = history[0] ?? null;
+  const featuredWork = useMemo(
+    () =>
+      heroResume?.work ??
+      library.works.find((work) => !!library.movieMetadata[work.id]?.posterUrl) ??
+      library.works[0] ??
+      null,
+    [heroResume, library.movieMetadata, library.works],
+  );
+  const restHistory = heroResume ? history.slice(1) : [];
   const cloudCount = library.accounts.filter((account) => account.provider !== "local").length;
   const isNew = library.loaded && !library.sources.length && !cloudCount;
   // A document whose storage was removed can no longer be opened. Until the accounts have loaded
@@ -70,21 +81,21 @@ export function HomeView({ library, notify, onNavigate, onOpenWork, onAddStorage
             <h2>欢迎使用 Cove</h2>
             <p>把本机磁盘和云盘里的影片、剧集、音乐与文档放在一处。连接一个存储位置，再选择要放进资料库的文件夹。</p>
             <div className="welcome-actions">
-              <button className="btn prominent large" onClick={onAddStorage}>
+              <button className="btn prominent large capsule" onClick={onAddStorage}>
                 <Plus size={14} />
                 添加存储…
               </button>
-              <button className="btn large" onClick={() => onNavigate({ name: "storage", accountId: "local", path: "/" })}>
+              <button className="btn large capsule" onClick={() => onNavigate({ name: "storage", accountId: "local", path: "/" })}>
                 浏览本地磁盘
               </button>
             </div>
           </div>
           <ol className="welcome-steps">
             <li>
-              <span className="glyph blue small">1</span>连接本地磁盘、WebDAV 或网盘
+              <span className="glyph orange small">1</span>连接本地磁盘、WebDAV 或网盘
             </li>
             <li>
-              <span className="glyph purple small">2</span>把文件夹设为影视、音乐或文档
+              <span className="glyph teal small">2</span>把文件夹设为影视、音乐或文档
             </li>
             <li>
               <span className="glyph pink small">3</span>Cove 整理作品、剧集和歌词
@@ -93,13 +104,23 @@ export function HomeView({ library, notify, onNavigate, onOpenWork, onAddStorage
         </section>
       )}
 
-      {history.length > 0 && (
+      {!isNew && featuredWork && (
+        <HomeHero
+          work={featuredWork}
+          resume={heroResume}
+          library={library}
+          onPlay={(file, fromStart) => void player.play(file, { fromStart })}
+          onOpenWork={onOpenWork}
+        />
+      )}
+
+      {restHistory.length > 0 && (
         <section className="section">
           <div className="section-header">
-            <h2 className="section-title">继续播放</h2>
+            <h2 className="section-title">继续观看</h2>
           </div>
           <div className="resume-grid">
-            {history.map((item) => (
+            {restHistory.map((item) => (
               <ResumeCard
                 key={item.work.id}
                 item={item}
@@ -171,7 +192,7 @@ export function HomeView({ library, notify, onNavigate, onOpenWork, onAddStorage
         </section>
       )}
 
-      {!isNew && !history.length && !reading.length && !studying.length && (
+      {!isNew && !featuredWork && !reading.length && !studying.length && (
         <EmptyState
           icon={<Play size={40} strokeWidth={1.3} />}
           title="没有可以继续的内容"
@@ -179,6 +200,79 @@ export function HomeView({ library, notify, onNavigate, onOpenWork, onAddStorage
         />
       )}
     </div>
+  );
+}
+
+function HomeHero({
+  work,
+  resume,
+  library,
+  onPlay,
+  onOpenWork,
+}: {
+  work: MediaWork;
+  resume: ResumeItem | null;
+  library: Library;
+  onPlay: (file: ResumeItem["file"], fromStart: boolean) => void;
+  onOpenWork: (work: MediaWork) => void;
+}) {
+  const metadata = library.movieMetadata[work.id];
+  const title = displayTitleOf(work, metadata);
+  const file = resume?.file ?? work.files[0];
+  const progress = resume && resume.duration > 0 ? Math.min(100, (resume.position / resume.duration) * 100) : 0;
+  const isResuming = !!resume && (progress > 0 || !!resume.upNext);
+  const detail = resume && work.isSeries
+    ? `${work.seasons.length > 1 ? `${seasonLabel(seasonOf(file))} · ` : ""}${episodeLabel(file, Math.max(0, work.files.indexOf(file)))}`
+    : workSubtitle(work, metadata);
+
+  return (
+    <section className="home-hero" aria-label={isResuming ? "继续播放" : "精选影片"}>
+      <div className="home-hero-backdrop" aria-hidden="true">
+        {metadata?.posterUrl && <img src={metadata.posterUrl} alt="" />}
+      </div>
+      <div className="home-hero-scrim" aria-hidden="true" />
+      <div className="home-hero-content">
+        <button className="home-hero-poster" onClick={() => onOpenWork(work)} aria-label={`查看 ${title} 详情`}>
+          {metadata?.posterUrl ? (
+            <img src={metadata.posterUrl} alt="" draggable={false} />
+          ) : (
+            <Film size={34} strokeWidth={1.4} />
+          )}
+        </button>
+        <div className="home-hero-body">
+          <div className="home-hero-meta">
+            <span className="hero-pill">{isResuming ? (resume?.upNext ? "下一集" : "继续观看") : work.isSeries ? "剧集" : "精选"}</span>
+            {metadata && metadata.rating > 0 && (
+              <span className="hero-rating">
+                <Star size={11} fill="currentColor" strokeWidth={0} />
+                {metadata.rating.toFixed(1)}
+              </span>
+            )}
+            <span className="hero-detail truncate">{detail}</span>
+          </div>
+          <h2 className="home-hero-title truncate">{title}</h2>
+          {metadata?.overview && <p className="home-hero-overview">{metadata.overview}</p>}
+          {progress > 0 && resume && (
+            <div className="home-hero-progress">
+              <span className="progress">
+                <span style={{ width: `${Math.max(3, progress)}%` }} />
+              </span>
+              <span className="tabular">{formatRemaining(resume.position, resume.duration)}</span>
+            </div>
+          )}
+          <div className="home-hero-actions">
+            <button className="btn prominent large capsule" onClick={() => file && onPlay(file, false)}>
+              <Play size={14} fill="currentColor" strokeWidth={0} />
+              {progress > 0 ? "继续播放" : "立即播放"}
+            </button>
+            <button className="btn large capsule hero-secondary-btn" onClick={() => onOpenWork(work)}>
+              <Info size={14} />
+              查看详情
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }
 

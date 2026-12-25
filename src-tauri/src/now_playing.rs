@@ -42,6 +42,8 @@ struct Shown<'a> {
 mod system {
     use std::ffi::{c_char, c_int, CString};
 
+    pub struct PreparedArtwork(Vec<u8>);
+
     unsafe extern "C" {
         fn nimbus_now_playing_install(callback: extern "C" fn(c_int, f64));
         fn nimbus_now_playing_update(
@@ -69,12 +71,19 @@ mod system {
         unsafe { nimbus_now_playing_clear() };
     }
 
-    pub fn set_artwork(bytes: Option<&[u8]>) {
-        match bytes {
-            Some(bytes) => unsafe { nimbus_now_playing_set_artwork(bytes.as_ptr(), bytes.len()) },
-            None => unsafe { nimbus_now_playing_set_artwork(std::ptr::null(), 0) },
-        }
+    pub fn clear_artwork() {
+        unsafe { nimbus_now_playing_set_artwork(std::ptr::null(), 0) };
     }
+
+    pub async fn prepare_artwork(bytes: Vec<u8>) -> Option<PreparedArtwork> {
+        Some(PreparedArtwork(bytes))
+    }
+
+    pub fn commit_artwork(prepared: PreparedArtwork) {
+        unsafe { nimbus_now_playing_set_artwork(prepared.0.as_ptr(), prepared.0.len()) };
+    }
+
+    pub fn discard_artwork(_prepared: PreparedArtwork) {}
 
     pub fn update(shown: &super::Shown) {
         let text = |value: &str| CString::new(value.replace('\0', "")).unwrap_or_default();
@@ -95,23 +104,30 @@ mod system {
 
 #[cfg(windows)]
 mod system {
-    use std::{cell::RefCell, time::Duration};
+    use std::{cell::RefCell, path::PathBuf, time::Duration};
 
     use parking_lot::Mutex;
     use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
     use tauri::Manager;
+
+    pub struct PreparedArtwork {
+        path: PathBuf,
+        url: String,
+    }
 
     thread_local! {
         /// The controls live on the main thread, which owns the window they belong to.
         static CONTROLS: RefCell<Option<MediaControls>> = const { RefCell::new(None) };
     }
     /// The cover, as a file path and URL the system reads it from.
-    static ARTWORK: Mutex<Option<(std::path::PathBuf, String)>> = Mutex::new(None);
+    static ARTWORK: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
-    fn remove_artwork_file(previous: Option<(std::path::PathBuf, String)>, keep: Option<&std::path::Path>) {
+    fn remove_artwork_file_async(previous: Option<(PathBuf, String)>, keep: Option<PathBuf>) {
         if let Some((old_path, _)) = previous {
-            if keep != Some(old_path.as_path()) {
-                let _ = std::fs::remove_file(old_path);
+            if keep.as_deref() != Some(old_path.as_path()) {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(old_path);
+                });
             }
         }
     }
@@ -161,31 +177,45 @@ mod system {
 
     pub fn clear() {
         let old = ARTWORK.lock().take();
-        remove_artwork_file(old, None);
+        remove_artwork_file_async(old, None);
         on_main(|controls| {
             let _ = controls.set_playback(MediaPlayback::Stopped);
         });
     }
 
-    pub fn set_artwork(bytes: Option<&[u8]>) {
-        let Some(bytes) = bytes else {
-            let old = ARTWORK.lock().take();
-            remove_artwork_file(old, None);
-            return;
-        };
-        // A new name for each cover, so the system does not show a cached earlier one; Windows
-        // reads the image by its extension.
-        let extension = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpg" };
-        let path = std::env::temp_dir().join(format!("cove-artwork-{:x}.{extension}", md5::compute(bytes)));
-        if std::fs::write(&path, bytes).is_ok() {
-            if let Ok(url) = url::Url::from_file_path(&path) {
-                let keep = path.clone();
-                let old = ARTWORK.lock().replace((path, url.into()));
-                remove_artwork_file(old, Some(&keep));
-            } else {
-                let _ = std::fs::remove_file(&path);
+    pub fn clear_artwork() {
+        let old = ARTWORK.lock().take();
+        remove_artwork_file_async(old, None);
+    }
+
+    pub async fn prepare_artwork(bytes: Vec<u8>) -> Option<PreparedArtwork> {
+        tokio::task::spawn_blocking(move || {
+            // A new name for each cover, so the system does not show a cached earlier one; Windows
+            // reads the image by its extension.
+            let extension = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpg" };
+            let path = std::env::temp_dir().join(format!("cove-artwork-{:x}.{extension}", md5::compute(&bytes)));
+            std::fs::write(&path, &bytes).ok()?;
+            match url::Url::from_file_path(&path) {
+                Ok(url) => Some(PreparedArtwork { path, url: url.into() }),
+                Err(()) => {
+                    let _ = std::fs::remove_file(&path);
+                    None
+                }
             }
-        }
+        })
+        .await
+        .ok()?
+    }
+
+    pub fn commit_artwork(prepared: PreparedArtwork) {
+        let keep = prepared.path.clone();
+        let old = ARTWORK.lock().replace((prepared.path, prepared.url));
+        remove_artwork_file_async(old, Some(keep));
+    }
+
+    pub fn discard_artwork(prepared: PreparedArtwork) {
+        let keep = ARTWORK.lock().as_ref().map(|(path, _)| path.clone());
+        remove_artwork_file_async(Some((prepared.path, prepared.url)), keep);
     }
 
     pub fn update(shown: &super::Shown) {
@@ -210,9 +240,16 @@ mod system {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod system {
+    pub struct PreparedArtwork;
+
     pub fn install() {}
     pub fn clear() {}
-    pub fn set_artwork(_bytes: Option<&[u8]>) {}
+    pub fn clear_artwork() {}
+    pub async fn prepare_artwork(_bytes: Vec<u8>) -> Option<PreparedArtwork> {
+        Some(PreparedArtwork)
+    }
+    pub fn commit_artwork(_prepared: PreparedArtwork) {}
+    pub fn discard_artwork(_prepared: PreparedArtwork) {}
     pub fn update(_shown: &super::Shown) {}
 }
 
@@ -286,7 +323,7 @@ pub fn sync(status: &PlayerStatus, describe: impl FnOnce(&str) -> (String, bool)
         let info = state.info.take().filter(|info| info.file_id == file_id);
         let artwork = state.artwork.take().filter(|(owner, _)| owner == file_id);
         if artwork.is_none() {
-            system::set_artwork(None);
+            system::clear_artwork();
         }
         *state = Published::new();
         state.file_id = Some(file_id.to_owned());
@@ -390,15 +427,20 @@ async fn load_artwork(file_id: String, url: String) {
         }
         bytes.extend_from_slice(&chunk);
     }
+    let Some(prepared) = system::prepare_artwork(bytes).await else {
+        return;
+    };
     let mut state = STATE.lock();
     if state.file_id.as_deref() != Some(file_id.as_str())
         && state.info.as_ref().map(|info| info.file_id.as_str()) != Some(file_id.as_str())
     {
+        drop(state);
+        system::discard_artwork(prepared);
         return;
     }
     state.artwork = Some((file_id.clone(), url));
     state.revision += 1;
-    system::set_artwork(Some(&bytes));
+    system::commit_artwork(prepared);
     if state.file_id.as_deref() == Some(file_id.as_str()) {
         state.published_revision = state.revision;
         publish(&state);

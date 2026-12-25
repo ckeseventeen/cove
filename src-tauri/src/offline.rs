@@ -19,11 +19,23 @@ use crate::{
 };
 
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
-static QUEUE: LazyLock<parking_lot::Mutex<VecDeque<String>>> = LazyLock::new(Default::default);
-static ACTIVE: LazyLock<parking_lot::Mutex<HashMap<String, Progress>>> = LazyLock::new(Default::default);
-static CANCELLED: LazyLock<parking_lot::Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+static STATE: LazyLock<parking_lot::Mutex<OfflineState>> = LazyLock::new(Default::default);
 static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 const ATTEMPTS: usize = 4;
+
+struct RunningJob {
+    job_id: u64,
+    file_id: String,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct OfflineState {
+    next_job_id: u64,
+    queue: VecDeque<String>,
+    active: HashMap<String, Progress>,
+    running: Option<RunningJob>,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -78,44 +90,79 @@ fn emit(app: &AppHandle, progress: &Progress) {
     let _ = app.emit("offline-progress", progress);
 }
 
-/// Queue files for download; ones already downloaded, queued or not from a cloud are skipped.
-pub fn enqueue(app: &AppHandle, files: Vec<MediaFile>) -> usize {
-    let mut queued = 0;
+fn enqueue_into(state: &mut OfflineState, files: Vec<MediaFile>, has_copy: impl Fn(&MediaFile) -> bool) -> Vec<Progress> {
+    let mut queued = Vec::new();
     for file in files {
-        if local_copy(&file).is_some() || QUEUE.lock().contains(&file.id) || ACTIVE.lock().contains_key(&file.id) {
+        if has_copy(&file) || state.queue.contains(&file.id) || state.active.contains_key(&file.id) {
             continue;
         }
-        CANCELLED.lock().remove(&file.id);
-        QUEUE.lock().push_back(file.id.clone());
-        let progress = Progress { file_id: file.id.clone(), state: "queued".into(), received: 0, total: file.size, message: None };
-        ACTIVE.lock().insert(file.id.clone(), progress.clone());
-        emit(app, &progress);
-        queued += 1;
+        state.queue.push_back(file.id.clone());
+        let progress = Progress {
+            file_id: file.id.clone(),
+            state: "queued".into(),
+            received: 0,
+            total: file.size,
+            message: None,
+        };
+        state.active.insert(file.id, progress.clone());
+        queued.push(progress);
     }
-    WAKE.notify_one();
     queued
+}
+
+fn cancel_in(state: &mut OfflineState, file_ids: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut emitted = Vec::new();
+    let mut remove_parts = Vec::new();
+    for id in file_ids {
+        state.queue.retain(|queued| queued != id);
+        let was_active = state.active.remove(id).is_some();
+        let is_running = match state.running.as_ref() {
+            Some(job) if job.file_id == *id => {
+                let _ = job.cancel.send(true);
+                true
+            }
+            _ => false,
+        };
+        if was_active || is_running {
+            emitted.push(id.clone());
+        }
+        // An active download cleans its .part file once fetch drops its file handle.
+        if !is_running {
+            remove_parts.push(id.clone());
+        }
+    }
+    (emitted, remove_parts)
+}
+
+/// Queue files for download; ones already downloaded, queued or not from a cloud are skipped.
+pub fn enqueue(app: &AppHandle, files: Vec<MediaFile>) -> usize {
+    let queued = {
+        let mut state = STATE.lock();
+        enqueue_into(&mut state, files, |file| local_copy(file).is_some())
+    };
+    let count = queued.len();
+    for progress in &queued {
+        emit(app, progress);
+    }
+    if count > 0 {
+        WAKE.notify_one();
+    }
+    count
 }
 
 /// Stop downloading (or waiting to download) these files and drop what was fetched.
 pub fn cancel(app: &AppHandle, file_ids: &[String]) {
-    for id in file_ids {
-        QUEUE.lock().retain(|queued| queued != id);
-        CANCELLED.lock().insert(id.clone());
-        let (was_active, downloading) = {
-            let mut active = ACTIVE.lock();
-            let downloading = active.get(id).is_some_and(|progress| progress.state == "downloading");
-            let removed = active.remove(id).is_some();
-            (removed, downloading)
-        };
-        if was_active {
-            emit(app, &Progress { file_id: id.clone(), state: "cancelled".into(), received: 0, total: 0, message: None });
+    let (emitted, remove_parts) = {
+        let mut state = STATE.lock();
+        cancel_in(&mut state, file_ids)
+    };
+    for id in remove_parts {
+        if let Ok(path) = partial_path(&id) {
+            let _ = std::fs::remove_file(path);
         }
-        // An active download cleans its .part file once fetch drops its file handle.
-        if !downloading {
-            if let Ok(path) = partial_path(id) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+    }
+    for id in emitted {
+        emit(app, &Progress { file_id: id, state: "cancelled".into(), received: 0, total: 0, message: None });
     }
 }
 
@@ -126,6 +173,34 @@ pub fn remove(app: &AppHandle, files: &[MediaFile]) {
             let _ = std::fs::remove_file(path);
         }
         emit(app, &Progress { file_id: file.id.clone(), state: "cancelled".into(), received: 0, total: 0, message: None });
+    }
+}
+
+/// Cancel and delete any offline downloads (complete or partial) for the given file ids.
+pub fn remove_by_ids(app: &AppHandle, file_ids: &[String]) {
+    if file_ids.is_empty() {
+        return;
+    }
+    cancel(app, file_ids);
+    let wanted: HashSet<&str> = file_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| valid_id(id))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let Ok(dir) = directory() else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some((id, _)) = name.split_once('.') else { continue };
+        if wanted.contains(id) && std::fs::remove_file(entry.path()).is_ok() {
+            emit(app, &Progress { file_id: id.to_owned(), state: "cancelled".into(), received: 0, total: 0, message: None });
+        }
     }
 }
 
@@ -143,7 +218,13 @@ pub fn prune_orphans(store: &crate::store::Store) {
         } else {
             continue;
         };
-        if QUEUE.lock().contains(&id.to_owned()) || ACTIVE.lock().contains_key(id) {
+        let in_use = {
+            let state = STATE.lock();
+            state.queue.iter().any(|queued| queued == id)
+                || state.active.contains_key(id)
+                || matches!(state.running.as_ref(), Some(job) if job.file_id == id)
+        };
+        if in_use {
             continue;
         }
         let keep = store.get_media_file(id).is_ok() && store.has_source_file(id).unwrap_or(false);
@@ -155,7 +236,7 @@ pub fn prune_orphans(store: &crate::store::Store) {
 
 /// What is downloaded, downloading or waiting.
 pub fn list(state: &AppState) -> Vec<Progress> {
-    let mut items: Vec<Progress> = ACTIVE.lock().values().cloned().collect();
+    let mut items: Vec<Progress> = STATE.lock().active.values().cloned().collect();
     let Ok(entries) = directory().and_then(|directory| Ok(std::fs::read_dir(directory)?)) else {
         return items;
     };
@@ -174,24 +255,53 @@ pub fn list(state: &AppState) -> Vec<Progress> {
     items
 }
 
+fn finish_job(state: &mut OfflineState, job_id: u64, file_id: &str, was_cancelled: bool) -> Option<u64> {
+    if matches!(state.running.as_ref(), Some(job) if job.job_id == job_id) {
+        state.running = None;
+    }
+    if was_cancelled {
+        return None;
+    }
+    let finished = state.active.remove(file_id);
+    Some(finished.as_ref().map_or(0, |progress| progress.total))
+}
+
 /// The download worker: one file at a time, for as long as the app runs.
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let store = std::sync::Arc::clone(&app.state::<AppState>().store);
         let _ = tokio::task::spawn_blocking(move || prune_orphans(&store)).await;
         loop {
-            let next = QUEUE.lock().pop_front();
-            let Some(file_id) = next else {
+            let next = {
+                let mut state = STATE.lock();
+                match state.queue.pop_front() {
+                    Some(file_id) => {
+                        state.next_job_id += 1;
+                        let job_id = state.next_job_id;
+                        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                        state.running = Some(RunningJob {
+                            job_id,
+                            file_id: file_id.clone(),
+                            cancel: cancel_tx,
+                        });
+                        Some((job_id, file_id, cancel_rx))
+                    }
+                    None => None,
+                }
+            };
+            let Some((job_id, file_id, mut cancel_rx)) = next else {
                 WAKE.notified().await;
                 continue;
             };
-            let result = download(&app, &file_id).await;
-            let cancelled = CANCELLED.lock().remove(&file_id);
-            let finished = ACTIVE.lock().remove(&file_id);
-            if cancelled {
+            let result = download(&app, job_id, &file_id, &mut cancel_rx).await;
+            let was_cancelled = *cancel_rx.borrow();
+            let total = {
+                let mut state = STATE.lock();
+                finish_job(&mut state, job_id, &file_id, was_cancelled)
+            };
+            let Some(total) = total else {
                 continue;
-            }
-            let total = finished.as_ref().map_or(0, |progress| progress.total);
+            };
             let progress = match result {
                 Ok(size) => Progress { file_id, state: "done".into(), received: size, total: size, message: None },
                 Err(error) => Progress { file_id, state: "failed".into(), received: 0, total, message: Some(error.to_string()) },
@@ -201,36 +311,68 @@ pub fn start(app: AppHandle) {
     });
 }
 
-async fn download(app: &AppHandle, file_id: &str) -> Result<u64> {
+async fn rename_replacing(partial: &Path, target: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(partial, target).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if cfg!(windows) && tokio::fs::try_exists(target).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(target).await;
+                tokio::fs::rename(partial, target).await
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn wait_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*cancel_rx.borrow_and_update() {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn download(
+    app: &AppHandle,
+    job_id: u64,
+    file_id: &str,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<u64> {
     let state = app.state::<AppState>();
     let file = state.store.get_media_file(file_id)?;
     let target = final_path(&file)?;
     let partial = partial_path(file_id)?;
     tokio::fs::create_dir_all(target.parent().unwrap_or(Path::new("/"))).await?;
     let (url, token) = state.proxy.create_download_url(file_id.to_owned()).await;
+    let report_cancel = cancel_rx.clone();
     let report = |progress: Progress| {
-        if CANCELLED.lock().contains(&progress.file_id) {
+        let mut offline_state = STATE.lock();
+        if !matches!(offline_state.running.as_ref(), Some(job) if job.job_id == job_id)
+            || *report_cancel.borrow()
+        {
             return;
         }
-        ACTIVE.lock().insert(progress.file_id.clone(), progress.clone());
+        offline_state.active.insert(progress.file_id.clone(), progress.clone());
+        drop(offline_state);
         emit(app, &progress);
     };
-    let result = fetch(&file, &url, &partial, report).await;
+    let result = fetch(&file, &url, &partial, cancel_rx, report).await;
     state.proxy.release(&token).await;
     let size = match result {
         Ok(size) => size,
         Err(error) => {
-            if CANCELLED.lock().contains(file_id) {
+            if *cancel_rx.borrow() {
                 let _ = tokio::fs::remove_file(&partial).await;
             }
             return Err(error);
         }
     };
-    if CANCELLED.lock().contains(file_id) {
+    if *cancel_rx.borrow() {
         let _ = tokio::fs::remove_file(&partial).await;
         return Err(NimbusError::Validation("已取消".into()));
     }
-    tokio::fs::rename(&partial, &target).await?;
+    rename_replacing(&partial, &target).await?;
     Ok(size)
 }
 
@@ -241,24 +383,36 @@ fn parse_content_range_total(header: Option<&reqwest::header::HeaderValue>) -> O
 }
 
 /// Fetch into `partial`, continuing from what it holds; a dropped connection resumes a few times.
-async fn fetch(file: &MediaFile, url: &str, partial: &Path, report: impl Fn(Progress)) -> Result<u64> {
+async fn fetch(
+    file: &MediaFile,
+    url: &str,
+    partial: &Path,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    report: impl Fn(Progress),
+) -> Result<u64> {
     let client = crate::http_client::direct_transfer_http();
     let mut last_error = None;
     for attempt in 0..ATTEMPTS {
-        if CANCELLED.lock().contains(&file.id) {
+        if *cancel_rx.borrow() {
             return Err(NimbusError::Validation("已取消".into()));
         }
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(2 * attempt as u64)).await;
-            if CANCELLED.lock().contains(&file.id) {
-                return Err(NimbusError::Validation("已取消".into()));
+            tokio::select! {
+                biased;
+                _ = wait_cancel(cancel_rx) => return Err(NimbusError::Validation("已取消".into())),
+                _ = tokio::time::sleep(Duration::from_secs(2 * attempt as u64)) => {}
             }
         }
         let mut received = tokio::fs::metadata(partial).await.map(|metadata| metadata.len()).unwrap_or(0);
         let request = client
             .get(url)
             .header(reqwest::header::RANGE, format!("bytes={received}-"));
-        let raw_response = match request.send().await {
+        let sent = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel_rx) => return Err(NimbusError::Validation("已取消".into())),
+            res = request.send() => res,
+        };
+        let raw_response = match sent {
             Ok(response) => response,
             Err(error) => {
                 last_error = Some(NimbusError::from(error));
@@ -277,7 +431,7 @@ async fn fetch(file: &MediaFile, url: &str, partial: &Path, report: impl Fn(Prog
                 continue;
             }
         };
-        if CANCELLED.lock().contains(&file.id) {
+        if *cancel_rx.borrow() {
             return Err(NimbusError::Validation("已取消".into()));
         }
         // A server that ignores the range sends the whole file again.
@@ -302,10 +456,13 @@ async fn fetch(file: &MediaFile, url: &str, partial: &Path, report: impl Fn(Prog
             .await?;
         let mut reported = Instant::now();
         let outcome: Result<()> = async {
-            while let Some(chunk) = response.chunk().await? {
-                if CANCELLED.lock().contains(&file.id) {
-                    return Err(NimbusError::Validation("已取消".into()));
-                }
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = wait_cancel(cancel_rx) => return Err(NimbusError::Validation("已取消".into())),
+                    res = response.chunk() => res?,
+                };
+                let Some(chunk) = next_chunk else { break };
                 output.write_all(&chunk).await?;
                 received += chunk.len() as u64;
                 if reported.elapsed() >= Duration::from_millis(500) {
@@ -321,7 +478,7 @@ async fn fetch(file: &MediaFile, url: &str, partial: &Path, report: impl Fn(Prog
         match outcome {
             Ok(()) if total == 0 || received >= total => return Ok(received),
             Ok(()) => last_error = Some(NimbusError::Validation("下载提前结束".into())),
-            Err(error) if CANCELLED.lock().contains(&file.id) => return Err(error),
+            Err(error) if *cancel_rx.borrow() => return Err(error),
             Err(error) => last_error = Some(error),
         }
     }
@@ -379,14 +536,16 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
 
         let fresh = directory.join(".fresh.part");
-        let size = fetch(&file("fresh", CONTENT.len() as u64), &url, &fresh, |_| ()).await.unwrap();
+        let (_tx1, mut rx1) = tokio::sync::watch::channel(false);
+        let size = fetch(&file("fresh", CONTENT.len() as u64), &url, &fresh, &mut rx1, |_| ()).await.unwrap();
         assert_eq!(size, CONTENT.len() as u64);
         assert_eq!(std::fs::read(&fresh).unwrap(), *CONTENT);
 
         // Half was fetched before the connection dropped: only the rest is requested.
         let resumed = directory.join(".resumed.part");
         std::fs::write(&resumed, &CONTENT[..1_234_567]).unwrap();
-        let size = fetch(&file("resumed", CONTENT.len() as u64), &url, &resumed, |_| ()).await.unwrap();
+        let (_tx2, mut rx2) = tokio::sync::watch::channel(false);
+        let size = fetch(&file("resumed", CONTENT.len() as u64), &url, &resumed, &mut rx2, |_| ()).await.unwrap();
         assert_eq!(size, CONTENT.len() as u64);
         assert_eq!(std::fs::read(&resumed).unwrap(), *CONTENT);
         let _ = std::fs::remove_dir_all(directory);
@@ -427,9 +586,79 @@ mod tests {
         // Both unknown (0) and shrunken (file.size > actual) complete with actual server size.
         for size in [0, 999_999] {
             let part = directory.join(format!(".{size}.part"));
-            let downloaded = fetch(&file(&format!("f{size}"), size), &url, &part, |_| ()).await.unwrap();
+            let (_tx, mut rx) = tokio::sync::watch::channel(false);
+            let downloaded = fetch(&file(&format!("f{size}"), size), &url, &part, &mut rx, |_| ()).await.unwrap();
             assert_eq!(downloaded, BODY.len() as u64);
         }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn cancel_and_immediate_reenqueue_keeps_old_job_cancelled_and_new_job_queued() {
+        let mut state = OfflineState::default();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        state.next_job_id = 1;
+        state.running = Some(RunningJob {
+            job_id: 1,
+            file_id: "vid-1".into(),
+            cancel: tx,
+        });
+        state.active.insert(
+            "vid-1".into(),
+            Progress {
+                file_id: "vid-1".into(),
+                state: "downloading".into(),
+                received: 50,
+                total: 100,
+                message: None,
+            },
+        );
+
+        let (emitted, remove_parts) = cancel_in(&mut state, &["vid-1".to_owned()]);
+        assert_eq!(emitted, vec!["vid-1"]);
+        assert!(remove_parts.is_empty());
+        assert!(*rx.borrow(), "old job watch signal must stay cancelled");
+
+        // Immediately re-enqueue the same file before the old job cleans up.
+        let queued = enqueue_into(&mut state, vec![file("vid-1", 100)], |_| false);
+        assert_eq!(queued.len(), 1);
+        assert!(*rx.borrow(), "re-enqueue must not clear old job cancellation");
+        assert_eq!(state.queue.front().map(String::as_str), Some("vid-1"));
+        assert_eq!(state.active["vid-1"].state, "queued");
+
+        // When the old cancelled job finishes, it clears `running` but preserves the new queued entry.
+        assert_eq!(finish_job(&mut state, 1, "vid-1", true), None);
+        assert!(state.running.is_none());
+        assert_eq!(state.active["vid-1"].state, "queued");
+        assert_eq!(state.queue.front().map(String::as_str), Some("vid-1"));
+    }
+
+    #[tokio::test]
+    async fn fetch_aborts_immediately_when_cancelled() {
+        use axum::{routing::get, Router};
+        let router = Router::new().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "late"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let directory = std::env::temp_dir().join(format!("cove-offline-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let part = directory.join(".slow.part");
+
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(true);
+        });
+        let started = Instant::now();
+        let err = fetch(&file("slow", 4), &url, &part, &mut rx, |_| ()).await.unwrap_err();
+        assert!(err.to_string().contains("已取消"));
+        assert!(started.elapsed() < Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(directory);
     }
 }

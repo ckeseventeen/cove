@@ -76,11 +76,36 @@ export const previewReading: ReadingProgress[] = [
   { docKey: 'preview:/演示/文档/书/设计心理学.pdf', accountId: 'preview', path: '/演示/文档/书/设计心理学.pdf', entryId: '', name: '设计心理学.pdf', size: 1_200_000, page: 12, pageCount: 280, updatedAt: 1789142000 },
 ];
 
-export const previewMetadata: Record<string, MovieMetadata> = Object.fromEntries(names.map((name, index) => [`movie-${index}`, {
-  tmdbId: index, mediaType: index >= 8 ? 'tv' : 'movie', title: name.split('.')[0], originalTitle: name.split('.')[0],
-  year: 2025 - index % 7, overview: '这是一组用于检验界面布局的虚构媒体数据。一段平静的旅程，几位萍水相逢的人，在海边小城度过一个漫长的夏天。',
-  rating: 7.1 + index % 3 / 2, genres: index % 4 === 0 ? ['剧情', '爱情'] : ['剧情'], cast: ['演示演员', '另一位演员', '第三位演员'],
-}]));
+const posterPalettes = [
+  ['#1f3a5f', '#e07a3b'],
+  ['#2a3d3c', '#c79a5b'],
+  ['#232b42', '#4fa3b8'],
+  ['#3d2428', '#e6786b'],
+  ['#26382b', '#76b88e'],
+  ['#2f2c3a', '#d8a25e'],
+  ['#1e2d3b', '#38bdf8'],
+  ['#3a2820', '#f0943e'],
+  ['#182c3a', '#4ea8a8'],
+];
+
+function demoPoster(title: string, index: number, isSeries: boolean) {
+  const [dark, warm] = posterPalettes[index % posterPalettes.length];
+  const label = isSeries ? '剧集' : '电影';
+  const short = [...title].slice(0, 6).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${dark}"/><stop offset="1" stop-color="#0b0e14"/></linearGradient><radialGradient id="glow" cx="72%" cy="24%" r="68%"><stop offset="0" stop-color="${warm}" stop-opacity="0.72"/><stop offset="1" stop-color="${warm}" stop-opacity="0"/></radialGradient></defs><rect width="400" height="600" fill="url(#bg)"/><rect width="400" height="600" fill="url(#glow)"/><circle cx="290" cy="140" r="110" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1.5"/><path d="M0 430 Q140 360 280 420 T400 390 L400 600 L0 600 Z" fill="rgba(0,0,0,0.28)"/><text x="34" y="502" fill="rgba(255,255,255,0.72)" font-family="sans-serif" font-size="18" font-weight="600" letter-spacing="4">${label}</text><text x="34" y="550" fill="#ffffff" font-family="sans-serif" font-size="40" font-weight="700">${short}</text></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
+export const previewMetadata: Record<string, MovieMetadata> = Object.fromEntries(names.map((name, index) => {
+  const title = name.split('.')[0];
+  const isSeries = index >= 8;
+  return [`movie-${index}`, {
+    tmdbId: index, mediaType: isSeries ? 'tv' : 'movie', title, originalTitle: title,
+    year: 2025 - index % 7, overview: '这是一组用于检验界面布局的虚构媒体数据。一段平静的旅程，几位萍水相逢的人，在海边小城度过一个漫长的夏天。',
+    rating: 7.4 + (index % 5) * 0.4, genres: index % 4 === 0 ? ['剧情', '爱情'] : ['剧情'], cast: ['演示演员', '另一位演员', '第三位演员'],
+    posterUrl: demoPoster(title, index, isSeries),
+  }];
+}));
 
 export const previewRecent: RecentPlayback[] = [
   { fileId: 'movie-0', position: 1820, duration: 7200, updatedAt: 1789142400 },

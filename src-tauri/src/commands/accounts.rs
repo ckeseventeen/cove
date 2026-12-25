@@ -59,9 +59,11 @@ pub(crate) async fn account_remove(
     state.credentials.write().await.remove(&account_id);
     credentials::forget_lock(&account_id);
     let secret_ref = stored.secret_ref;
+    let cleanup_app = app.clone();
     tokio::task::spawn_blocking(move || {
         secret_delete(SERVICE, &secret_ref);
         crate::ai_subtitles::remove_for_files(&file_ids);
+        crate::offline::remove_by_ids(&cleanup_app, &file_ids);
     })
     .await
     .map_err(|error| NimbusError::Internal(error.to_string()))?;
